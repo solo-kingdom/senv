@@ -140,8 +140,9 @@ func TestCodexProjectsModelCatalog(t *testing.T) {
 			SupportedReasoningLevels []struct {
 				Effort string `json:"effort"`
 			} `json:"supported_reasoning_levels"`
-			ContextWindow   int      `json:"context_window"`
-			InputModalities []string `json:"input_modalities"`
+			ContextWindow              int      `json:"context_window"`
+			InputModalities            []string `json:"input_modalities"`
+			SupportsReasoningSummaries *bool    `json:"supports_reasoning_summaries"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(mustRead(t, catalogPath), &catalog); err != nil {
@@ -175,6 +176,11 @@ func TestCodexProjectsModelCatalog(t *testing.T) {
 	}
 	if !slices.Equal(unknown.InputModalities, []string{"text"}) {
 		t.Fatalf("catalog[2] input_modalities = %v, want text template", unknown.InputModalities)
+	}
+	for i, entry := range catalog.Models {
+		if entry.SupportsReasoningSummaries == nil || *entry.SupportsReasoningSummaries {
+			t.Fatalf("catalog[%d] supports_reasoning_summaries = %v, want explicit false", i, entry.SupportsReasoningSummaries)
+		}
 	}
 }
 

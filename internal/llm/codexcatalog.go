@@ -48,6 +48,7 @@ type codexModelEntry struct {
 	SupportedInAPI             bool                  `json:"supported_in_api"`
 	Priority                   int                   `json:"priority"`
 	BaseInstructions           string                `json:"base_instructions"`
+	SupportsReasoningSummaries bool                  `json:"supports_reasoning_summaries"`
 	SupportVerbosity           bool                  `json:"support_verbosity"`
 	TruncationPolicy           codexTruncationPolicy `json:"truncation_policy"`
 	SupportsParallelToolCalls  bool                  `json:"supports_parallel_tool_calls"`
@@ -92,6 +93,8 @@ func buildCodexCatalog(req SwitchRequest) ([]byte, error) {
 			SupportedInAPI:             true,
 			Priority:                   i,
 			BaseInstructions:           "You are Codex, a coding agent based on " + displayName + ". You and the user share the same workspace and collaborate to achieve the user's goals.",
+			// 新版 codex 强制要求该字段；写 false 避免向三方/网关端点发 reasoning.summary 触发 400。
+			SupportsReasoningSummaries: false,
 			SupportVerbosity:           false,
 			TruncationPolicy:           codexTruncationPolicy{Mode: codexTruncationMode, Limit: codexTruncationLimit},
 			SupportsParallelToolCalls:  true,
