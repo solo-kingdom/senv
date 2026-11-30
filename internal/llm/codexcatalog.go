@@ -199,22 +199,22 @@ func validateCodexCatalog(entries []codexModelEntry) error {
 			if strings.TrimSpace(entry.DefaultReasoningLevel) != "" {
 				return fmt.Errorf("%s (%s): default_reasoning_level %q is set without supported_reasoning_levels", where, entry.Slug, entry.DefaultReasoningLevel)
 			}
-			break
-		}
-		defaultOK := false
-		for _, level := range entry.SupportedReasoningLevels {
-			if strings.TrimSpace(level.Effort) == "" {
-				return fmt.Errorf("%s (%s): supported_reasoning_levels has an empty effort", where, entry.Slug)
+		} else {
+			defaultOK := false
+			for _, level := range entry.SupportedReasoningLevels {
+				if strings.TrimSpace(level.Effort) == "" {
+					return fmt.Errorf("%s (%s): supported_reasoning_levels has an empty effort", where, entry.Slug)
+				}
+				if level.Effort == entry.DefaultReasoningLevel {
+					defaultOK = true
+				}
 			}
-			if level.Effort == entry.DefaultReasoningLevel {
-				defaultOK = true
+			if strings.TrimSpace(entry.DefaultReasoningLevel) == "" {
+				return fmt.Errorf("%s (%s): default_reasoning_level is empty", where, entry.Slug)
 			}
-		}
-		if strings.TrimSpace(entry.DefaultReasoningLevel) == "" {
-			return fmt.Errorf("%s (%s): default_reasoning_level is empty", where, entry.Slug)
-		}
-		if !defaultOK {
-			return fmt.Errorf("%s (%s): default_reasoning_level %q is not in supported_reasoning_levels", where, entry.Slug, entry.DefaultReasoningLevel)
+			if !defaultOK {
+				return fmt.Errorf("%s (%s): default_reasoning_level %q is not in supported_reasoning_levels", where, entry.Slug, entry.DefaultReasoningLevel)
+			}
 		}
 		if _, dup := seen[entry.Slug]; dup {
 			return fmt.Errorf("%s: duplicate model slug %q", where, entry.Slug)
