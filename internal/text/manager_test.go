@@ -542,3 +542,53 @@ func assertTextDirMode(t *testing.T, path string, mode os.FileMode) {
 		t.Fatalf("directory mode of %q = %04o, want %04o", path, info.Mode().Perm(), mode.Perm())
 	}
 }
+
+func TestManagerAppend(t *testing.T) {
+	mgr, _ := setupTestTextManager(t)
+	mustGroup(t, mgr, "profile")
+
+	// Missing key without Create -> error.
+	if _, err := mgr.Append("profile", "prefs", "- rule 1", AppendOptions{}); err == nil {
+		t.Fatal("expected error appending missing key without Create")
+	}
+
+	// Missing key with Create -> initializes key.
+	res, err := mgr.Append("profile", "prefs", "- rule 1", AppendOptions{Create: true})
+	if err != nil {
+		t.Fatalf("append create: %v", err)
+	}
+	if !res.Created || !res.Changed || res.After != "- rule 1" {
+		t.Fatalf("unexpected create result: %+v", res)
+	}
+
+	// Preserve description on subsequent append.
+	desc := "my preferences"
+	if err := mgr.SetWithDescription("profile", "prefs", "- rule 1", &desc); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := mgr.Append("profile", "prefs", "- rule 2", AppendOptions{Dedup: true})
+	if err != nil {
+		t.Fatalf("append second: %v", err)
+	}
+	if !res2.Changed || res2.After != "- rule 1\n- rule 2" {
+		t.Fatalf("unexpected append result: %+v", res2)
+	}
+	gotVal, gotDesc, err := mgr.GetWithMeta("profile", "prefs")
+	if err != nil || gotVal != "- rule 1\n- rule 2" || gotDesc != desc {
+		t.Fatalf("GetWithMeta = (%q, %q, %v)", gotVal, gotDesc, err)
+	}
+
+	// Dedup skips identical line.
+	res3, err := mgr.Append("profile", "prefs", "- rule 2", AppendOptions{Dedup: true})
+	if err != nil {
+		t.Fatalf("append dedup: %v", err)
+	}
+	if res3.Changed {
+		t.Fatalf("expected Changed=false on duplicate: %+v", res3)
+	}
+
+	// Empty addition rejected.
+	if _, err := mgr.Append("profile", "prefs", "   \n", AppendOptions{}); err == nil {
+		t.Fatal("expected error for empty addition")
+	}
+}

@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -281,16 +283,42 @@ var textDeleteCmd = &cobra.Command{
 
 // --- text list ---
 
+var textListAll bool
+
 var textListCmd = &cobra.Command{
 	Use:   "list [group]",
 	Short: "List text blocks",
-	Long:  `List text blocks in a group. Shows key name, size, and last updated time.`,
+	Long:  `List text blocks in a group (or all non-empty groups with --all). Shows key name, size, and last updated time.`,
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if textListAll && len(args) > 0 {
+			return fmt.Errorf("cannot specify [group] together with --all")
+		}
 		autoPull(cmd, refreshRequested(cmd))
 		textManager, err := getTextManager()
 		if err != nil {
 			return err
+		}
+
+		if textListAll {
+			groups, err := textManager.ListGroups()
+			if err != nil {
+				return err
+			}
+			sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
+			printed := 0
+			for _, g := range groups {
+				infos, err := textManager.List(g.Name)
+				if err != nil || len(infos) == 0 {
+					continue
+				}
+				printTextInfoList(g.Name, infos)
+				printed += len(infos)
+			}
+			if printed == 0 {
+				fmt.Println("No text blocks found")
+			}
+			return nil
 		}
 
 		listGroup := textGroup
@@ -308,18 +336,94 @@ var textListCmd = &cobra.Command{
 			return nil
 		}
 
-		fmt.Printf("\n[%s]\n", listGroup)
-		for _, info := range infos {
-			fmt.Printf("  %-20s %6d bytes  %s",
-				info.Key,
-				info.Size,
-				info.UpdatedAt.Format("2006-01-02 15:04"))
-			if info.Description != "" {
-				fmt.Printf("  %s", info.Description)
+		printTextInfoList(listGroup, infos)
+		return nil
+	},
+}
+
+func printTextInfoList(group string, infos []text.TextInfo) {
+	fmt.Printf("\n[%s]\n", group)
+	for _, info := range infos {
+		fmt.Printf("  %-20s %6d bytes  %s",
+			info.Key,
+			info.Size,
+			info.UpdatedAt.Format("2006-01-02 15:04"))
+		if info.Description != "" {
+			fmt.Printf("  %s", info.Description)
+		}
+		fmt.Println()
+	}
+}
+
+// --- text append ---
+
+var (
+	textAppendFile      string
+	textAppendSeparator string
+	textAppendDedup     bool
+	textAppendCreate    bool
+	textAppendNoDiff    bool
+)
+
+var textAppendCmd = &cobra.Command{
+	Use:   "append <key|group:key> [value]",
+	Short: "Atomically append content to a text block",
+	Long: `Atomically append content to a text block while preserving its description.
+Input priority: --file > stdin pipe > positional [value].`,
+	Args: cobra.RangeArgs(1, 2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		var addition string
+		switch {
+		case textAppendFile != "":
+			raw, err := os.ReadFile(textAppendFile)
+			if err != nil {
+				return err
 			}
-			fmt.Println()
+			addition = string(raw)
+		case isPipe():
+			raw, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
+			addition = string(raw)
+		case len(args) >= 2:
+			addition = args[1]
+		default:
+			return fmt.Errorf("value is required via --file, stdin, or argument")
 		}
 
+		textManager, err := getTextManager()
+		if err != nil {
+			return err
+		}
+		group, key := resolveAddressKey(args[0], textGroup)
+		target := "text:" + group + ":" + key
+
+		res, err := textManager.Append(group, key, addition, text.AppendOptions{
+			Separator: textAppendSeparator,
+			Dedup:     textAppendDedup,
+			Create:    textAppendCreate,
+		})
+		if err != nil {
+			auditOp(session.AuditOpText, target, false, "append 失败")
+			return err
+		}
+		auditOp(session.AuditOpText, target, true, "append")
+
+		if !res.Changed {
+			fmt.Printf("= Skipped duplicate for %s:%s\n", group, key)
+			return nil
+		}
+		action := "Appended"
+		if res.Created {
+			action = "Created"
+		}
+		fmt.Printf("✓ %s %s:%s (%d -> %d bytes)\n", action, group, key, len(res.Before), len(res.After))
+		if !textAppendNoDiff {
+			for _, line := range strings.Split(strings.TrimRight(addition, "\n"), "\n") {
+				fmt.Printf("+ %s\n", line)
+			}
+		}
 		return nil
 	},
 }
@@ -498,12 +602,21 @@ func init() {
 	textGetCmd.Flags().StringVar(&textGetMode, "mode", "0600", "output file permissions in strict octal form (0000-0777)")
 	textGetCmd.Flags().BoolVar(&textGetCopy, "copy", false, "copy output to clipboard")
 	addRefreshFlag(textListCmd)
+	textListCmd.Flags().BoolVarP(&textListAll, "all", "a", false, "list text blocks across all non-empty groups")
+
+	// text append flags
+	textAppendCmd.Flags().StringVar(&textAppendFile, "file", "", "read content to append from file")
+	textAppendCmd.Flags().StringVar(&textAppendSeparator, "separator", "\n", "separator between existing value and addition")
+	textAppendCmd.Flags().BoolVar(&textAppendDedup, "dedup", false, "skip if all non-empty lines already exist")
+	textAppendCmd.Flags().BoolVar(&textAppendCreate, "create", false, "create key if it does not exist")
+	textAppendCmd.Flags().BoolVar(&textAppendNoDiff, "no-diff", false, "suppress added-lines summary")
 
 	// Register subcommands
 	textCmd.AddCommand(textSetCmd)
 	textCmd.AddCommand(textGetCmd)
 	textCmd.AddCommand(textDeleteCmd)
 	textCmd.AddCommand(textListCmd)
+	textCmd.AddCommand(textAppendCmd)
 	textCmd.AddCommand(textImportCmd)
 	textCmd.AddCommand(textExportCmd)
 	textCmd.AddCommand(textGroupCmd)

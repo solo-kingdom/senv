@@ -242,3 +242,71 @@ func TestTextExportFlow(t *testing.T) {
 		t.Fatalf("missing --path error = %v", err)
 	}
 }
+
+func TestTextListAllAndAppend(t *testing.T) {
+	newTextTestProject(t)
+	mgr, err := getTextManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AddGroup("profile", "profile group"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Set("default", "DKEY", "dval"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Set("profile", "preferences", "- 2026-12-01：旧规则"); err != nil {
+		t.Fatal(err)
+	}
+
+	// text list --all 与 [group] 互斥
+	textListAll = true
+	t.Cleanup(func() { textListAll = false })
+	if err := textListCmd.RunE(&cobra.Command{}, []string{"profile"}); err == nil {
+		t.Fatal("expected error when both --all and [group] are provided")
+	}
+	if err := textListCmd.RunE(&cobra.Command{}, nil); err != nil {
+		t.Fatalf("text list --all: %v", err)
+	}
+	textListAll = false
+
+	// text append positional + --dedup
+	textAppendDedup = true
+	textAppendNoDiff = true
+	t.Cleanup(func() {
+		textAppendDedup = false
+		textAppendNoDiff = false
+		textAppendFile = ""
+		textAppendCreate = false
+	})
+	if err := textAppendCmd.RunE(&cobra.Command{}, []string{"profile:preferences", "- 2026-12-02：新规则"}); err != nil {
+		t.Fatalf("text append: %v", err)
+	}
+	got, err := mgr.Get("profile", "preferences")
+	if err != nil || got != "- 2026-12-01：旧规则\n- 2026-12-02：新规则" {
+		t.Fatalf("after append = %q, %v", got, err)
+	}
+	if log := readAuditLogForTest(t); !strings.Contains(log, "append") {
+		t.Fatalf("audit missing append: %s", log)
+	}
+
+	// duplicate skipped
+	if err := textAppendCmd.RunE(&cobra.Command{}, []string{"profile:preferences", "- 2026-12-02：新规则"}); err != nil {
+		t.Fatalf("text append dedup: %v", err)
+	}
+
+	// --file + --create
+	tmp := filepath.Join(t.TempDir(), "add.txt")
+	if err := os.WriteFile(tmp, []byte("- 2026-12-02：文件规则"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	textAppendFile = tmp
+	textAppendCreate = true
+	if err := textAppendCmd.RunE(&cobra.Command{}, []string{"profile:aesthetics"}); err != nil {
+		t.Fatalf("text append --file --create: %v", err)
+	}
+	gotAesth, err := mgr.Get("profile", "aesthetics")
+	if err != nil || gotAesth != "- 2026-12-02：文件规则" {
+		t.Fatalf("aesthetics = %q, %v", gotAesth, err)
+	}
+}

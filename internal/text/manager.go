@@ -161,6 +161,105 @@ func (m *Manager) SetWithDescription(group, key, value string, description *stri
 	return m.saveTextFile(group, key, entry)
 }
 
+// AppendOptions configures atomic text append behavior.
+type AppendOptions struct {
+	Separator string
+	Dedup     bool
+	Create    bool
+}
+
+// AppendResult describes the outcome of Manager.Append.
+type AppendResult struct {
+	Before  string
+	After   string
+	Changed bool
+	Created bool
+}
+
+// Append atomically appends addition to an existing (or newly created when Create=true) text entry.
+func (m *Manager) Append(group, key, addition string, opts AppendOptions) (AppendResult, error) {
+	if err := validateIdentity(group, key); err != nil {
+		return AppendResult{}, err
+	}
+	if !m.mutationLocked {
+		var out AppendResult
+		err := m.mutate(func(locked *Manager) error {
+			var innerErr error
+			out, innerErr = locked.Append(group, key, addition, opts)
+			return innerErr
+		})
+		return out, err
+	}
+	if strings.TrimSpace(addition) == "" {
+		return AppendResult{}, fmt.Errorf("addition must not be empty")
+	}
+	if err := m.requireGroup(group); err != nil {
+		return AppendResult{}, err
+	}
+
+	entry, err := m.loadTextFile(group, key)
+	created := false
+	if err != nil {
+		if !opts.Create {
+			return AppendResult{}, fmt.Errorf("text %s:%s not found (pass --create to initialize): %w", group, key, err)
+		}
+		entry = storage.NewTextEntry("")
+		created = true
+	}
+
+	before := entry.Value
+	if opts.Dedup && !created && allNonEmptyLinesPresent(before, addition) {
+		return AppendResult{Before: before, After: before, Changed: false, Created: false}, nil
+	}
+
+	sep := opts.Separator
+	if sep == "" {
+		sep = "\n"
+	}
+	var after string
+	switch {
+	case before == "":
+		after = addition
+	case strings.HasSuffix(before, sep):
+		after = before + strings.TrimLeft(addition, "\n")
+	default:
+		after = before + sep + strings.TrimLeft(addition, "\n")
+	}
+
+	if len(after) > storage.MaxTextSize {
+		return AppendResult{}, fmt.Errorf("text value exceeds %d bytes limit (%d bytes)", storage.MaxTextSize, len(after))
+	}
+
+	entry.Value = after
+	entry.Size = len(after)
+	entry.UpdatedAt = time.Now()
+	if err := m.saveTextFile(group, key, entry); err != nil {
+		return AppendResult{}, err
+	}
+	return AppendResult{Before: before, After: after, Changed: true, Created: created}, nil
+}
+
+func allNonEmptyLinesPresent(existing, addition string) bool {
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(existing, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			seen[trimmed] = struct{}{}
+		}
+	}
+	hasLine := false
+	for _, line := range strings.Split(addition, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		hasLine = true
+		if _, ok := seen[trimmed]; !ok {
+			return false
+		}
+	}
+	return hasLine
+}
+
 // Get retrieves a text entry's value from a group
 func (m *Manager) Get(group, key string) (string, error) {
 	if err := validateIdentity(group, key); err != nil {
