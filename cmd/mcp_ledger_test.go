@@ -105,6 +105,38 @@ func TestMCPLedgerAppendGetAndUpdate(t *testing.T) {
 	if len(head.Fields) != 1 || head.Fields[0].Name != "location" || head.Fields[0].Value != "home" {
 		t.Fatalf("fields = %+v", head.Fields)
 	}
+
+	// 组合更新：description + tags + fields + links + status 一次生效
+	newDesc := "lnv production node"
+	res, _, err = m.ledgerUpdate(ctx, nil, ledgerUpdateInput{
+		Entity:      "device.lnv",
+		Group:       "personal",
+		Description: &newDesc,
+		AddTags:     []string{"prod"},
+		RemoveTags:  []string{"homelab"},
+		Fields:      []ledger.Field{{Name: "os", Value: "ubuntu"}, {Name: "location", Value: ""}},
+		AddLinks:    []ledger.Link{{Rel: "repo", Ref: "~/code"}},
+		Status:      "healthy",
+		Level:       "ok",
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("combined update = %v err=%v", res, err)
+	}
+
+	// get 应包含 links 与带 key 的记录
+	res, _, err = m.ledgerGet(ctx, nil, ledgerGetInput{Entity: "device.lnv", Group: "personal"})
+	if err != nil || res.IsError {
+		t.Fatalf("get after update = %v err=%v", res, err)
+	}
+	payload := textOf(t, res)
+	for _, want := range []string{newDesc, `"prod"`, `"os"`, `"repo"`, `"key": "device.lnv@`, `"healthy"`} {
+		if !strings.Contains(payload, want) {
+			t.Fatalf("get payload missing %s: %s", want, payload)
+		}
+	}
+	if strings.Contains(payload, `"homelab"`) || strings.Contains(payload, `"location"`) {
+		t.Fatalf("removed tag/field still present: %s", payload)
+	}
 }
 
 func TestMCPLedgerUpdateRequiresFieldOrStatus(t *testing.T) {

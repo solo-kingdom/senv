@@ -15,8 +15,8 @@ import (
 )
 
 // ledgerTab 浏览台账：左栏为分组侧栏（含 "All" 伪组），右栏为实体头列表；
-// `enter` 打开详情（字段 / 状态 / 时间线），`a` 追加不可变记录，`e` 改单字段，
-// `s` 写最近状态。刻意不提供删除记录的入口——删除是显式 CLI 动作。
+// `enter` 打开详情（字段 / 关联 / 状态 / 时间线），`a` 追加不可变记录，`e` 改单字段，
+// `E` 编辑实体头摘要与标签，`s` 写最近状态。刻意不提供删除记录的入口——删除是显式 CLI 动作。
 type ledgerTab struct {
 	mgr           Managers
 	width, height int
@@ -82,6 +82,7 @@ func (t *ledgerTab) Bindings() []KeyAction {
 		actDetail,
 		KeyAction{[]string{"a"}, "append record", grpItem, false},
 		KeyAction{[]string{"e"}, "edit field", grpItem, false},
+		KeyAction{[]string{"E"}, "edit head", grpItem, false},
 		KeyAction{[]string{"s"}, "set status", grpItem, false},
 		actEsc, actFilter, actRefresh,
 	)
@@ -440,6 +441,10 @@ func (t *ledgerTab) updateKey(msg tea.KeyMsg) (Tab, tea.Cmd) {
 		if !t.focusLeft {
 			return t.enterEditField()
 		}
+	case "E":
+		if !t.focusLeft {
+			return t.enterEditHead()
+		}
 	case "s":
 		if !t.focusLeft {
 			return t.enterSetStatus()
@@ -535,6 +540,24 @@ func (t *ledgerTab) enterEditField() (Tab, tea.Cmd) {
 	return t, nil
 }
 
+func (t *ledgerTab) enterEditHead() (Tab, tea.Cmd) {
+	h, ok := t.currentHead()
+	if !ok {
+		return t, warnToast("no entity selected")
+	}
+	key, _ := ledger.HeadKey(h.Type, h.ID)
+	f := newForm("edit head · "+key,
+		formField{key: "description", label: "description", kind: formText, value: h.Description, placeholder: "one-line summary"},
+		formField{key: "tags", label: "tags", kind: formText, value: strings.Join(h.Tags, ", "), placeholder: "comma-separated tags"},
+	)
+	t.form = f
+	t.form.SetSize(t.width, t.height)
+	t.formSubmit = func(values map[string]string) tea.Cmd {
+		return t.doEditHead(h.Group, key, values["description"], values["tags"])
+	}
+	return t, nil
+}
+
 func (t *ledgerTab) enterSetStatus() (Tab, tea.Cmd) {
 	h, ok := t.currentHead()
 	if !ok {
@@ -597,6 +620,30 @@ func (t *ledgerTab) doEditField(group, key, name, value string) tea.Cmd {
 		}
 		recordAudit(mgrs, session.AuditOpLedger, "ledger:"+group+":"+key, true, "edit "+name)
 		return ledgerReloadMsg{toast: "field saved"}
+	}
+}
+
+func (t *ledgerTab) doEditHead(group, key, description, tagsCSV string) tea.Cmd {
+	mgr := t.mgr.Ledger
+	mgrs := t.mgr
+	desc := strings.TrimSpace(description)
+	var tags []string
+	for _, part := range strings.Split(tagsCSV, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			tags = append(tags, s)
+		}
+	}
+	patch := ledger.HeadPatch{
+		Description: &desc,
+		Tags:        &tags,
+	}
+	return func() tea.Msg {
+		if _, err := mgr.UpdateHead(group, key, patch); err != nil {
+			recordAudit(mgrs, session.AuditOpLedger, "ledger:"+group+":"+key, false, "edit-head failed")
+			return errMsg{err: err}
+		}
+		recordAudit(mgrs, session.AuditOpLedger, "ledger:"+group+":"+key, true, "edit-head")
+		return ledgerReloadMsg{toast: "head updated"}
 	}
 }
 
@@ -771,6 +818,12 @@ func ledgerDetailLines(h *ledger.Head, records []ledger.RecordWithKey) []string 
 		lines = append(lines, "", "fields:")
 		for _, f := range h.Fields {
 			lines = append(lines, "  "+f.Name+": "+f.Value)
+		}
+	}
+	if len(h.Links) > 0 {
+		lines = append(lines, "", "links:")
+		for _, l := range h.Links {
+			lines = append(lines, "  "+l.Rel+": "+l.Ref)
 		}
 	}
 	if len(h.Status) > 0 {

@@ -129,6 +129,33 @@ func TestLedgerTabStatusAndField(t *testing.T) {
 	if err != nil || len(h.Fields) != 1 || h.Fields[0].Name != "location" {
 		t.Fatalf("fields = %+v err=%v", h.Fields, err)
 	}
+
+	// edit head (description + tags)
+	next, _ = tab.enterEditHead()
+	tab = next.(*ledgerTab)
+	if tab.form == nil {
+		t.Fatal("edit-head form did not open")
+	}
+	cmd = tab.formSubmit(map[string]string{"description": "updated node", "tags": "prod, self-host"})
+	if _, ok := cmd().(ledgerReloadMsg); !ok {
+		t.Fatal("edit-head did not return reload")
+	}
+	h, err = tab.mgr.Ledger.GetHead("personal", "device.lnv")
+	if err != nil || h.Description != "updated node" || len(h.Tags) != 2 || h.Tags[0] != "prod" {
+		t.Fatalf("head after edit = %+v err=%v", h, err)
+	}
+	// detail renders links
+	_, err = tab.mgr.Ledger.UpdateHead("personal", "device.lnv", ledger.HeadPatch{
+		AddLinks: []ledger.Link{{Rel: "repo", Ref: "~/code"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ = tab.mgr.Ledger.GetHead("personal", "device.lnv")
+	lines := strings.Join(ledgerDetailLines(h, nil), "\n")
+	if !strings.Contains(lines, "links:") || !strings.Contains(lines, "repo: ~/code") {
+		t.Fatalf("detail lines missing links: %s", lines)
+	}
 }
 
 func TestLedgerTabFilter(t *testing.T) {

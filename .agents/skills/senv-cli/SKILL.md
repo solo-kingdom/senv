@@ -206,12 +206,12 @@ git provider 之外，vault 可托管在 senv-server 上：
 
 台账是「实体 + 只追加操作记录」的配置源，随 vault 同步（server / git 两种通道都支持）。
 
-- **结构**：实体头（kind `ledger`）保存 `description`、`tags`、有序字段与最近 2 条状态；操作记录（kind `ledger_log`）不可变，一条记录一个同步条目，因此**多台设备/多个 agent 并发追加不会冲突**。组说明用 kind `ledger_meta`。
+- **结构**：实体头（kind `ledger`）保存 `description`、`tags`、有序字段、`links` 与最近 2 条状态；操作记录（kind `ledger_log`）不可变，一条记录一个同步条目，因此**多台设备/多个 agent 并发追加不会冲突**。组说明用 kind `ledger_meta`。
 - **键**：实体键 `<type>.<id>`（type 为小写 kebab-case 的开放枚举：device / infra / service / agent / container…，id 用别名、禁 `@`）；记录键 `<实体键>@<UTC 时间戳>-<4hex>`，按前缀枚举实体记录、按字典序即时间序。
-- **命令**：`senv ledger create <type>.<id> --description …`、`list [--type] [--json]`、`get`、`log`、`timeline [--type]`、`append <组:实体键> --summary … [--body|--body-file] [--kind op|note|correction] [--agent] [--at YYYY-MM-DD]`、`edit --field 名称=值`（空值删字段）、`set-status --text … [--level]`、`delete-record`（确认后删，同步为 tombstone）。
+- **命令**：`senv ledger create [<组>:]<type>.<id> [--description …] [--tag …] [--field k=v] [--link rel=ref] [--force]`（默认防覆盖）、`list [--group … | --all] [--type] [--json]`、`get [--json]`、`log [--grep …] [--since YYYY-MM-DD] [--by …] [--json]`（展示记录键）、`timeline [--group …] [--type] [--by …] [--json]`、`append <组:实体键> --summary … [--body|--body-file] [--kind op|note|correction] [--agent] [--at YYYY-MM-DD] [--supersedes <key>]`、`edit [--description …] [--field 名称=值] [--tags … | --add-tag/--remove-tag] [--add-link/--remove-link]`、`set-status --text … [--level]`、`delete-record`、`delete <组:实体键> [--with-records] [--yes]`（有记录时默认拒绝）。
 - **回滚语义**：记录没有更新命令——写错就追加 `--kind correction`；删除是显式动作，最后版本留在条目历史（`senv history ledger_log:…`）。实体头修改走既有冲突检测。
-- **MCP 面**：`senv_ledger_list` / `senv_ledger_get` / `senv_ledger_append` / `senv_ledger_update`（只读 + 追加 + 单字段/状态更新；**刻意无删除**，失控 agent 的最大破坏半径只是多写几条可更正记录）。`senv_search --kind ledger` 只命中实体头（type/id/description/tags），不含记录正文。
-- **TUI Ledger Tab**：左栏分组侧栏（All + 各组，按 `space` 可展开/折叠该组下的 `type` 子树），右栏实体列表；`enter` 详情（字段/状态/时间线），`a` 追加记录（summary + 可选 body 走 $EDITOR），`e` 改单字段（空值删字段），`s` 写最近状态，`/` 过滤。写入与 CLI 同语义并记 `op_ledger` 审计。
+- **MCP 面**：`senv_ledger_list` / `senv_ledger_get`（含 `links` 与记录 `key`） / `senv_ledger_append` / `senv_ledger_update`（支持 `description`/`tags`/`fields`/`links`/`status` 组合局部更新；**刻意无删除**，失控 agent 的最大破坏半径只是多写几条可更正记录）。`senv_search --kind ledger` 只命中实体头（type/id/description/tags），不含记录正文。
+- **TUI Ledger Tab**：左栏分组侧栏（All + 各组，按 `space` 可展开/折叠该组下的 `type` 子树），右栏实体列表；`enter` 详情（字段/关联/状态/时间线），`a` 追加记录（summary + 可选 body 走 $EDITOR），`e` 改单字段（空值删字段），`E` 编辑实体头摘要与标签，`s` 写最近状态，`/` 过滤。写入与 CLI 同语义并记 `op_ledger` 审计。
 - **限制**：台账内不放密钥值（只写指纹/引用）；`import`/`export` 属迁移变更（`senv ledger import/export`），当前未提供。
 
 ## 路径树（`senv tree`）

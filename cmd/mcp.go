@@ -827,9 +827,9 @@ func registerMCPTools(s *mcp.Server, authorize mcpRequestAuthorizer, autoPull fu
 	mcp.AddTool(s, &mcp.Tool{Name: "mcp_server_list", Description: "List stored MCP server profiles (read-only; alias/transport/description only, no env values)."}, guardMCPTool("mcp_server_list", authorize, autoPull, (*managers).mcpServerList))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_search", Description: "Fuzzy-search vault metadata across env/text/backup/config/ssh/llm/mcp/ledger. Returns identifiers and descriptions only — never values."}, guardMCPTool("senv_search", authorize, autoPull, (*managers).search))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_list", Description: "List ledger entity heads (type/id/description/tags/updated; no field values), optionally filtered by group or type."}, guardMCPTool("senv_ledger_list", authorize, autoPull, (*managers).ledgerList))
-	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_get", Description: "Get one ledger entity head (fields + status) plus its most recent records."}, guardMCPTool("senv_ledger_get", authorize, autoPull, (*managers).ledgerGet))
+	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_get", Description: "Get one ledger entity head (description, tags, fields, links, status) plus its most recent records with record keys."}, guardMCPTool("senv_ledger_get", authorize, autoPull, (*managers).ledgerGet))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_append", Description: "Append an immutable ledger record (op/note/correction). Records are never overwritten; fix a mistake with a correction."}, guardMCPTool("senv_ledger_append", authorize, autoPull, (*managers).ledgerAppend))
-	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_update", Description: "Update a ledger entity head: set/replace one field (empty value deletes it) or write the latest status. No record is deleted."}, guardMCPTool("senv_ledger_update", authorize, autoPull, (*managers).ledgerUpdate))
+	mcp.AddTool(s, &mcp.Tool{Name: "senv_ledger_update", Description: "Update a ledger entity head: patch description, tags, fields (empty value deletes), links, and/or write the latest status. No record or entity is deleted."}, guardMCPTool("senv_ledger_update", authorize, autoPull, (*managers).ledgerUpdate))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_tree_ls", Description: "List files in an encrypted path tree group (path/mode/size/sha256; no content), optionally under a prefix."}, guardMCPTool("senv_tree_ls", authorize, autoPull, (*managers).treeLs))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_tree_get", Description: "Read one text file from an encrypted path tree (binary files are refused)."}, guardMCPTool("senv_tree_get", authorize, autoPull, (*managers).treeGet))
 	mcp.AddTool(s, &mcp.Tool{Name: "senv_tree_set", Description: "Write one text file into an encrypted path tree. Refuses .env/*.key/*.pem paths. No delete/pull/push via MCP."}, guardMCPTool("senv_tree_set", authorize, autoPull, (*managers).treeSet))
@@ -865,9 +865,9 @@ func toolCatalogue() []toolDef {
 		{"mcp_server_list", "List stored MCP server profiles (read-only; no env values)."},
 		{"senv_search", "Fuzzy-search vault metadata (identifiers/descriptions only; never values)."},
 		{"senv_ledger_list", "List ledger entity heads (no field values), optionally by group or type."},
-		{"senv_ledger_get", "Get one ledger entity head plus its most recent records."},
+		{"senv_ledger_get", "Get one ledger entity head (fields, links, status) plus its recent records with keys."},
 		{"senv_ledger_append", "Append an immutable ledger record (op/note/correction); never overwrites."},
-		{"senv_ledger_update", "Update a ledger head: one field (empty deletes) or latest status. No delete."},
+		{"senv_ledger_update", "Update a ledger head: description, tags, fields, links, and/or latest status. No delete."},
 		{"senv_tree_ls", "List files in an encrypted path tree group (no content), optionally under a prefix."},
 		{"senv_tree_get", "Read one text file from an encrypted path tree."},
 		{"senv_tree_set", "Write one text file into an encrypted path tree (refuses secret-like paths)."},
