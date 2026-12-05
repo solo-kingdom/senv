@@ -49,7 +49,9 @@ func (s *fakeRichSyncServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/metadata"):
 		if s.metadata == nil {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"vault metadata not found"}`))
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string][]byte{"blob": s.metadata})

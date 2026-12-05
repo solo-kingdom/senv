@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -461,4 +463,69 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+type missingRemoteMetaServer struct {
+	*fakeServer
+}
+
+func (m missingRemoteMetaServer) GetMetadata(context.Context, string) ([]byte, error) {
+	return nil, ErrVaultNotFound
+}
+
+func (m missingRemoteMetaServer) Pull(context.Context, string, int64) ([]Entry, int64, error) {
+	return nil, 0, ErrVaultNotFound
+}
+
+func TestPullDoesNotCorruptOrFailOnMissingRemoteMetadata(t *testing.T) {
+	srv := newFakeServer()
+	p, cache := newTestProvider(t, srv)
+	ctx := context.Background()
+
+	if _, err := p.SyncWithReport(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	beforeMeta, err := cache.readMetadata()
+	if err != nil {
+		t.Fatalf("readMetadata before: %v", err)
+	}
+
+	p.api = missingRemoteMetaServer{fakeServer: srv}
+	if _, err := p.pull(ctx); err != nil {
+		t.Fatalf("pull when remote metadata missing = %v, want nil (must not fail with invalid synced metadata)", err)
+	}
+	afterMeta, err := cache.readMetadata()
+	if err != nil {
+		t.Fatalf("readMetadata after: %v", err)
+	}
+	if string(afterMeta) != string(beforeMeta) {
+		t.Fatalf("local metadata changed when remote metadata missing: got %q, want %q", afterMeta, beforeMeta)
+	}
+}
+
+func TestPullRejectsProxyPlainText404(t *testing.T) {
+	proxy404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("Not Found"))
+	}))
+	defer proxy404.Close()
+
+	configDir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(configDir, "metadata.json"), []byte(`{"salt":"x","password_key":"y"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewServerProvider(proxy404.URL, "test-token", configDir, dataDir, "main")
+	_, err := p.SyncWithReport(context.Background())
+	if err == nil {
+		t.Fatal("expected error from proxy 404, got nil")
+	}
+	if strings.Contains(err.Error(), "invalid synced metadata") {
+		t.Fatalf("proxy 404 must not masquerade as invalid synced metadata: %v", err)
+	}
+	if !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 error message, got: %v", err)
+	}
 }

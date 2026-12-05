@@ -436,13 +436,23 @@ func (c *serverClient) doOnce(ctx context.Context, method, path string, body any
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(raw, &errBody) == nil && errBody.Error != "" {
-			return ErrVaultNotFound
+			if strings.Contains(strings.ToLower(errBody.Error), "vault") {
+				return ErrVaultNotFound
+			}
+			return fmt.Errorf("server 返回 404: %s", errBody.Error)
 		}
 		// 路由级 404（如旧版 server 无 /entries/lookup）返回纯文本 404 page not found
 		if strings.HasSuffix(path, "/entries/lookup") {
 			return ErrLookupUnsupported
 		}
-		return ErrVaultNotFound
+		snippet := strings.TrimSpace(string(raw))
+		if len(snippet) > 120 {
+			snippet = snippet[:120] + "..."
+		}
+		if snippet != "" {
+			return fmt.Errorf("server 返回 404（非 vault 缺失响应，可能被网关/白名单拦截或地址配置错误）: %s", snippet)
+		}
+		return fmt.Errorf("server 返回 404（非 vault 缺失响应，可能被网关/白名单拦截或地址配置错误）")
 	case resp.StatusCode == http.StatusMethodNotAllowed:
 		if strings.HasSuffix(path, "/entries/lookup") {
 			return ErrLookupUnsupported

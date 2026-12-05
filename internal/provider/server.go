@@ -668,6 +668,12 @@ func (p *ServerProvider) pullApplyLocked(st *syncState, remote []Entry, latest i
 			st.MetadataHash = localHash
 			metadataHealed = true
 		}
+	} else if metaUnchanged {
+		// 阶段 2 期间本地 metadata 发生并发修改，远端 metadata 仍等于 expectedMetaHash；
+		// 跳过远端覆盖，交由后续 push 乐观锁判定。
+	} else if !vaultFound && len(remoteMeta) == 0 {
+		// 远端尚无 metadata（GetMetadata 返回 ErrVaultNotFound），保留本地 metadata 交由后续 push 上传，
+		// 不把空字节当作新 metadata 写入或误报冲突。
 	} else if remoteHash != localHash {
 		remoteIter := 0
 		keyChanged := false
