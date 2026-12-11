@@ -40,6 +40,14 @@ const (
 	MaxSkillVersionNoteBytes = 1024
 	// MaxSkillUpstreamLen 是上游源地址的最大字节数。
 	MaxSkillUpstreamLen = 1024
+	// MaxSkillUpstreams 是单个 skill 允许绑定的上游源数量上限。
+	MaxSkillUpstreams = 32
+	// MaxSkillUpstreamMountLen 是上游挂载子路径的最大字节数。
+	MaxSkillUpstreamMountLen = 240
+	// SkillUpstreamRootMount 表示整包根模式挂载（与多上游互斥，可配合 extra_info 使用）。
+	SkillUpstreamRootMount = "."
+	// SkillUpstreamDefaultMountPrefix 是 reference skill 上游的默认挂载前缀。
+	SkillUpstreamDefaultMountPrefix = "references/"
 
 	// SkillScopeGlobal / SkillScopeProject 是 skill 安装作用域枚举。
 	SkillScopeGlobal  = "global"
@@ -72,23 +80,83 @@ type SkillVersion struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// SkillUpstream 描述 skill 绑定的一个上游源。
+//   - Mount == "."：单根模式（整包替换归档，可配合 ExtraInfo 轻量补充，与多上游及子目录挂载互斥）；
+//   - Mount == "<rel/dir>"（默认 "references/<name>"）：reference skill 挂载模式（pull 仅替换该子树，保留父根内容）。
+type SkillUpstream struct {
+	Name              string `json:"name"`
+	Source            string `json:"source"`
+	Mount             string `json:"mount"`
+	LastSyncedSHA256  string `json:"last_synced_sha256,omitempty"`
+	LastSyncedVersion string `json:"last_synced_version,omitempty"`
+}
+
+// IsRoot 报告该上游是否为单根整包模式。
+func (u SkillUpstream) IsRoot() bool {
+	return u.Mount == SkillUpstreamRootMount
+}
+
+// DefaultSkillUpstreamMount 返回给定上游名称对应的默认 reference skill 挂载目录。
+func DefaultSkillUpstreamMount(name string) string {
+	return SkillUpstreamDefaultMountPrefix + name
+}
+
 // SkillEntry 是 skill 索引中的一条元数据。正文（ustar tar.gz 或存量裸 tar）单独加密存放在
 // EncryptedFile 指向的密文里；索引本身在 v2 下加密存储。
 type SkillEntry struct {
-	ID             string         `json:"id"`
-	Group          string         `json:"group,omitempty"` // 空值等价于 default
-	Description    string         `json:"description,omitempty"`
-	DefaultInstall *bool          `json:"default_install,omitempty"` // nil = 继承组，最终兜底 false
-	InstallScope   string         `json:"install_scope,omitempty"`   // "" = 继承组，最终兜底 global
-	InstallPath    string         `json:"install_path,omitempty"`    // "" = 继承组（仅 project 生效）
-	Targets        []string       `json:"targets,omitempty"`         // 空 = 继承组，最终兜底全部
-	ExtraInfo      string         `json:"extra_info,omitempty"`      // apply 时追加到 SKILL.md 末尾的实例扩展信息（Markdown，勿放明文密钥）
-	Upstream       string         `json:"upstream,omitempty"`        // 上游源：本地路径（~/... 或绝对路径，目录或单文件）或 http(s) URL
-	CurrentVersion string         `json:"current_version,omitempty"` // 当前活跃版本号（存量未版本化条目为空）
-	Versions       []SkillVersion `json:"versions,omitempty"`        // 按创建时间升序记录的版本快照
-	EncryptedFile  string         `json:"encrypted_file"`            // 相对数据目录：skills/<group>/<id>.enc
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ID             string          `json:"id"`
+	Group          string          `json:"group,omitempty"` // 空值等价于 default
+	Description    string          `json:"description,omitempty"`
+	DefaultInstall *bool           `json:"default_install,omitempty"` // nil = 继承组，最终兜底 false
+	InstallScope   string          `json:"install_scope,omitempty"`   // "" = 继承组，最终兜底 global
+	InstallPath    string          `json:"install_path,omitempty"`    // "" = 继承组（仅 project 生效）
+	Targets        []string        `json:"targets,omitempty"`         // 空 = 继承组，最终兜底全部
+	ExtraInfo      string          `json:"extra_info,omitempty"`      // apply 时追加到 SKILL.md 末尾的实例扩展信息（Markdown，勿放明文密钥）
+	Upstream       string          `json:"upstream,omitempty"`        // 历史单值字段（只读兼容反序列化；normalizeSkillIndex 会迁移至 Upstreams 并清空）
+	Upstreams      []SkillUpstream `json:"upstreams,omitempty"`       // 统一 (name, source, mount) 上游列表（按 Name 字典序规范存储）
+	CurrentVersion string          `json:"current_version,omitempty"` // 当前活跃版本号（存量未版本化条目为空）
+	Versions       []SkillVersion  `json:"versions,omitempty"`        // 按创建时间升序记录的版本快照
+	EncryptedFile  string          `json:"encrypted_file"`            // 相对数据目录：skills/<group>/<id>.enc
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// EffectiveUpstreams 返回该条目的规范上游列表（兼容内存中仍只填了旧 Upstream 字段的场景）。
+func (e SkillEntry) EffectiveUpstreams() []SkillUpstream {
+	if len(e.Upstreams) > 0 {
+		out := make([]SkillUpstream, len(e.Upstreams))
+		copy(out, e.Upstreams)
+		return out
+	}
+	if strings.TrimSpace(e.Upstream) != "" {
+		return []SkillUpstream{{
+			Name:   e.ID,
+			Source: e.Upstream,
+			Mount:  SkillUpstreamRootMount,
+		}}
+	}
+	return nil
+}
+
+// HasUpstreams 报告该 skill 是否绑定了至少一个上游源。
+func (e SkillEntry) HasUpstreams() bool {
+	return len(e.Upstreams) > 0 || strings.TrimSpace(e.Upstream) != ""
+}
+
+// FindUpstream 按名称查找绑定的上游源。
+func (e SkillEntry) FindUpstream(name string) (SkillUpstream, bool) {
+	for _, u := range e.EffectiveUpstreams() {
+		if u.Name == name {
+			return u, true
+		}
+	}
+	return SkillUpstream{}, false
+}
+
+// IsRootUpstream 报告该 skill 是否处于单根整包上游模式。
+func (e SkillEntry) IsRootUpstream() bool {
+	ups := e.EffectiveUpstreams()
+	return len(ups) == 1 && ups[0].IsRoot()
 }
 
 // FindVersion 按版本号查找快照元数据。
@@ -363,6 +431,151 @@ func ValidateSkillUpstream(raw string) (string, error) {
 	return norm, nil
 }
 
+// ValidateSkillUpstreamName 校验并归一上游名称（同 skill id 字符规则，禁止空白/路径分隔符/'@'）。
+func ValidateSkillUpstreamName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", fmt.Errorf("skill upstream name is required")
+	}
+	if err := ValidateSkillID(name); err != nil {
+		return "", fmt.Errorf("invalid skill upstream name %q: %w", raw, err)
+	}
+	return name, nil
+}
+
+// ValidateSkillUpstreamMount 校验并归一上游挂载路径：
+//   - "."：单根模式（整包替换）；
+//   - 相对子目录路径（正斜杠、无首尾斜杠、无 '.'/'..'/'\'/':'/控制字符、不能覆盖根 SKILL.md 或 .senv-owned）。
+func ValidateSkillUpstreamMount(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", fmt.Errorf("skill upstream mount is required")
+	}
+	if p == SkillUpstreamRootMount {
+		return SkillUpstreamRootMount, nil
+	}
+	if strings.ContainsAny(p, "\\:") {
+		return "", fmt.Errorf("invalid skill upstream mount %q: forbidden character", raw)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid skill upstream mount %q: contains control characters", raw)
+		}
+	}
+	if strings.HasPrefix(p, "/") || filepath.IsAbs(p) {
+		return "", fmt.Errorf("invalid skill upstream mount %q: must be '.' or a relative directory path", raw)
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid skill upstream mount %q: must be '.' or a relative directory path", raw)
+	}
+	if len(trimmed) > MaxSkillUpstreamMountLen {
+		return "", fmt.Errorf("skill upstream mount %q is %d bytes, exceeds the %d byte limit", raw, len(trimmed), MaxSkillUpstreamMountLen)
+	}
+	segs := strings.Split(trimmed, "/")
+	for _, seg := range segs {
+		switch seg {
+		case "":
+			return "", fmt.Errorf("invalid skill upstream mount %q: empty path segment", raw)
+		case ".", "..":
+			return "", fmt.Errorf("invalid skill upstream mount %q: %q segment is not allowed", raw, seg)
+		}
+	}
+	if strings.EqualFold(segs[0], "SKILL.md") || segs[0] == ".senv-owned" {
+		return "", fmt.Errorf("invalid skill upstream mount %q: cannot mount on reserved root file %q", raw, segs[0])
+	}
+	return strings.Join(segs, "/"), nil
+}
+
+// NormalizeSkillUpstream 校验并归一单条 SkillUpstream（空 Mount 默认回落 references/<name>）。
+func NormalizeSkillUpstream(u SkillUpstream) (SkillUpstream, error) {
+	name, err := ValidateSkillUpstreamName(u.Name)
+	if err != nil {
+		return SkillUpstream{}, err
+	}
+	src, err := ValidateSkillUpstream(u.Source)
+	if err != nil {
+		return SkillUpstream{}, err
+	}
+	if src == "" {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: source is required", name)
+	}
+	mountRaw := strings.TrimSpace(u.Mount)
+	if mountRaw == "" {
+		mountRaw = DefaultSkillUpstreamMount(name)
+	}
+	mount, err := ValidateSkillUpstreamMount(mountRaw)
+	if err != nil {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: %w", name, err)
+	}
+	sha := strings.TrimSpace(u.LastSyncedSHA256)
+	if sha != "" && !isLowerHex64(sha) {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: invalid last_synced_sha256 %q", name, u.LastSyncedSHA256)
+	}
+	ver := strings.TrimSpace(u.LastSyncedVersion)
+	if ver != "" {
+		normVer, err := ValidateSkillVersion(ver)
+		if err != nil {
+			return SkillUpstream{}, fmt.Errorf("skill upstream %q: invalid last_synced_version: %w", name, err)
+		}
+		ver = normVer
+	}
+	return SkillUpstream{
+		Name:              name,
+		Source:            src,
+		Mount:             mount,
+		LastSyncedSHA256:  sha,
+		LastSyncedVersion: ver,
+	}, nil
+}
+
+// ValidateSkillUpstreams 校验并归一单个 skill 的上游列表：
+// 名称唯一（大小写不敏感）、数量上限、mount="." 与多上游互斥、挂载目录不重叠/互不为父子，并按 Name 字典序排序。
+func ValidateSkillUpstreams(upstreams []SkillUpstream) ([]SkillUpstream, error) {
+	if len(upstreams) == 0 {
+		return nil, nil
+	}
+	if len(upstreams) > MaxSkillUpstreams {
+		return nil, fmt.Errorf("too many skill upstreams (%d > %d)", len(upstreams), MaxSkillUpstreams)
+	}
+	out := make([]SkillUpstream, 0, len(upstreams))
+	seenNames := make(map[string]string, len(upstreams))
+	hasRoot := false
+	for _, raw := range upstreams {
+		u, err := NormalizeSkillUpstream(raw)
+		if err != nil {
+			return nil, err
+		}
+		lowerName := strings.ToLower(u.Name)
+		if prev, dup := seenNames[lowerName]; dup {
+			return nil, fmt.Errorf("duplicate skill upstream name %q (conflicts with %q)", u.Name, prev)
+		}
+		seenNames[lowerName] = u.Name
+		if u.IsRoot() {
+			hasRoot = true
+		}
+		out = append(out, u)
+	}
+	if hasRoot && len(out) > 1 {
+		return nil, fmt.Errorf("upstream with mount %q cannot be combined with other upstreams", SkillUpstreamRootMount)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	for i := 0; i < len(out); i++ {
+		if out[i].IsRoot() {
+			continue
+		}
+		mi := strings.ToLower(out[i].Mount)
+		for j := i + 1; j < len(out); j++ {
+			mj := strings.ToLower(out[j].Mount)
+			if mi == mj || strings.HasPrefix(mi, mj+"/") || strings.HasPrefix(mj, mi+"/") {
+				return nil, fmt.Errorf("skill upstreams %q (%s) and %q (%s) have overlapping mount paths",
+					out[i].Name, out[i].Mount, out[j].Name, out[j].Mount)
+			}
+		}
+	}
+	return out, nil
+}
+
 // ValidateSkillInstallScope 校验并归一安装作用域（空值表示继承）。
 func ValidateSkillInstallScope(scope string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(scope))
@@ -517,7 +730,22 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", mapID, err)
 		}
-		upstream, err := ValidateSkillUpstream(entry.Upstream)
+		legacyUpstream, err := ValidateSkillUpstream(entry.Upstream)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: %w", mapID, err)
+		}
+		if legacyUpstream != "" && len(entry.Upstreams) > 0 {
+			return nil, fmt.Errorf("skill %q: legacy upstream and upstreams cannot both be set", mapID)
+		}
+		rawUpstreams := entry.Upstreams
+		if legacyUpstream != "" {
+			rawUpstreams = []SkillUpstream{{
+				Name:   mapID,
+				Source: legacyUpstream,
+				Mount:  SkillUpstreamRootMount,
+			}}
+		}
+		upstreams, err := ValidateSkillUpstreams(rawUpstreams)
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", mapID, err)
 		}
@@ -535,7 +763,8 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		entry.InstallPath = installPath
 		entry.Targets = targets
 		entry.ExtraInfo = extraInfo
-		entry.Upstream = upstream
+		entry.Upstream = ""
+		entry.Upstreams = upstreams
 		normalized.Skills[mapID] = entry
 	}
 	return normalized, nil

@@ -55,9 +55,14 @@ type skillTab struct {
 	versionsList   []storage.SkillVersion
 	versionsIndex  int
 
+	upstreamsID    string
+	upstreamsList  []storage.SkillUpstream
+	upstreamsIndex int
+
 	// upstreamStatus 缓存在本会话中通过 c / C / p 检查得到的上游状态。
 	upstreamStatus map[string]*skill.UpstreamCheckResult
 	pullPlan       *skill.UpstreamCheckResult
+	pullFilter     []string
 }
 
 type skillMode int
@@ -67,6 +72,7 @@ const (
 	skillModeDelete
 	skillModePlan
 	skillModeVersions
+	skillModeUpstreams
 	skillModePullPlan
 )
 
@@ -115,6 +121,7 @@ type skillUpstreamCheckedMsg struct {
 	results []*skill.UpstreamCheckResult
 	single  bool
 	forPull bool
+	filter  []string
 	err     error
 }
 
@@ -137,17 +144,36 @@ func (t *skillTab) Bindings() []KeyAction {
 	switch t.mode {
 	case skillModeDelete:
 		return confirmBindings()
-	case skillModePlan, skillModePullPlan:
+	case skillModePlan:
 		return []KeyAction{
 			{[]string{"enter/y"}, "confirm", grpConfirm, false},
 			{[]string{"esc/n"}, "cancel", grpConfirm, false},
 		}
+	case skillModePullPlan:
+		acts := []KeyAction{
+			{[]string{"enter/y"}, "confirm", grpConfirm, false},
+			{[]string{"esc/n"}, "cancel", grpConfirm, false},
+		}
+		if t.pullPlan != nil && t.pullPlan.HasConflicts() {
+			acts = append(acts, KeyAction{[]string{"F"}, "force overwrite conflicts", grpConfirm, false})
+		}
+		return acts
 	case skillModeVersions:
 		return []KeyAction{
 			{[]string{"↑↓/jk"}, "select", grpNav, false},
 			{[]string{"enter/u"}, "use active", grpItem, false},
 			{[]string{"x"}, "apply version", grpItem, false},
 			{[]string{"d"}, "delete version", grpItem, false},
+			{[]string{"esc"}, "close", grpConfirm, false},
+		}
+	case skillModeUpstreams:
+		return []KeyAction{
+			{[]string{"↑↓/jk"}, "select", grpNav, false},
+			{[]string{"n/a"}, "add upstream", grpItem, false},
+			{[]string{"e"}, "edit upstream", grpItem, false},
+			{[]string{"d"}, "unbind upstream", grpItem, false},
+			{[]string{"c"}, "check selected", grpItem, false},
+			{[]string{"p"}, "pull selected", grpItem, false},
 			{[]string{"esc"}, "close", grpConfirm, false},
 		}
 	}
@@ -157,6 +183,7 @@ func (t *skillTab) Bindings() []KeyAction {
 		actDelete,
 		actDetail,
 		KeyAction{[]string{"v"}, "versions", grpItem, false},
+		KeyAction{[]string{"m"}, "upstreams", grpItem, false},
 		KeyAction{[]string{"c"}, "check upstream", grpItem, false},
 		KeyAction{[]string{"C"}, "check all upstreams", grpItem, false},
 		KeyAction{[]string{"p"}, "pull upstream", grpItem, false},
@@ -172,7 +199,8 @@ func (t *skillTab) Bindings() []KeyAction {
 
 func (t *skillTab) InputMode() bool {
 	return t.form != nil || t.filterBox.Active() || t.detail != nil ||
-		t.mode == skillModeDelete || t.mode == skillModePlan || t.mode == skillModeVersions || t.mode == skillModePullPlan
+		t.mode == skillModeDelete || t.mode == skillModePlan || t.mode == skillModeVersions ||
+		t.mode == skillModeUpstreams || t.mode == skillModePullPlan
 }
 
 func (t *skillTab) SetSize(width, height int) {
@@ -518,7 +546,11 @@ func (t *skillTab) cancelMode() {
 	t.versionsActive = ""
 	t.versionsList = nil
 	t.versionsIndex = 0
+	t.upstreamsID = ""
+	t.upstreamsList = nil
+	t.upstreamsIndex = 0
 	t.pullPlan = nil
+	t.pullFilter = nil
 }
 
 func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
@@ -649,6 +681,8 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 			return t.handlePullPlanKey(msg.String())
 		case skillModeVersions:
 			return t.handleVersionsKey(msg.String())
+		case skillModeUpstreams:
+			return t.handleUpstreamsKey(msg.String())
 		}
 		return t.handleKey(msg)
 	}
@@ -693,12 +727,14 @@ func (t *skillTab) handleKey(msg tea.KeyMsg) (Tab, tea.Cmd) {
 		return t.openDetail()
 	case "v":
 		return t.enterVersions()
+	case "m":
+		return t.enterUpstreams()
 	case "c":
-		return t.triggerCheckUpstream(false, false)
+		return t.triggerCheckUpstream(false, false, nil)
 	case "C":
-		return t.triggerCheckUpstream(true, false)
+		return t.triggerCheckUpstream(true, false, nil)
 	case "p":
-		return t.triggerCheckUpstream(false, true)
+		return t.triggerCheckUpstream(false, true, nil)
 	case "s":
 		if t.scopeOrDefault() == "project" {
 			t.scope = "global"
@@ -794,6 +830,14 @@ func (t *skillTab) enterAddForm() (Tab, tea.Cmd) {
 				_, err := skill.ValidateUpstreamAccess(v)
 				return err
 			}},
+		formField{key: "mount", label: "upstream mount", kind: formText, optional: true, placeholder: "references/<id> (default) or '.' for root",
+			validate: func(v string) error {
+				if strings.TrimSpace(v) == "" {
+					return nil
+				}
+				_, err := storage.ValidateSkillUpstreamMount(v)
+				return err
+			}},
 		optionalDescriptionField(""),
 		formField{key: "group", label: "group", kind: formText, optional: true, placeholder: "default"},
 		formField{key: "version", label: "version", kind: formText, optional: true, placeholder: "auto (v1 / frontmatter)"},
@@ -818,16 +862,17 @@ func (t *skillTab) submitAdd(values map[string]string) tea.Cmd {
 		}
 	}
 	opts := skill.AddOptions{
-		ID:          id,
-		SourceDir:   source,
-		Upstream:    upstream,
-		UpstreamSet: upstream != "",
-		Fetch:       t.fetchOptions(),
-		Group:       strings.TrimSpace(values["group"]),
-		Description: values["description"],
-		Version:     strings.TrimSpace(values["version"]),
-		Note:        strings.TrimSpace(values["note"]),
-		Force:       values["force"] == "yes",
+		ID:            id,
+		SourceDir:     source,
+		Upstream:      upstream,
+		UpstreamMount: strings.TrimSpace(values["mount"]),
+		UpstreamSet:   upstream != "",
+		Fetch:         t.fetchOptions(),
+		Group:         strings.TrimSpace(values["group"]),
+		Description:   values["description"],
+		Version:       strings.TrimSpace(values["version"]),
+		Note:          strings.TrimSpace(values["note"]),
+		Force:         values["force"] == "yes",
 	}
 	mgrs := t.mgr
 	return func() tea.Msg {
@@ -849,45 +894,69 @@ func (t *skillTab) enterEditForm() (Tab, tea.Cmd) {
 	if entry == nil {
 		return t, warnToast("no skill selected")
 	}
-	t.form = newForm("edit skill · "+entry.ID,
-		formField{key: "group", label: "group", kind: formText, value: entry.NormalizedGroup(),
+	ups := entry.EffectiveUpstreams()
+	fields := []formField{
+		{key: "group", label: "group", kind: formText, value: entry.NormalizedGroup(),
 			validate: func(v string) error {
 				_, err := storage.ValidateSkillGroup(strings.TrimSpace(v))
 				return err
 			}},
 		optionalDescriptionField(entry.Description),
-		formField{key: "upstream", label: "upstream", kind: formText, optional: true, value: entry.Upstream,
-			placeholder: "~/path/to/skill, https://.../skill.md, or empty to clear",
-			validate: func(v string) error {
-				s := strings.TrimSpace(v)
-				if s == "" || strings.EqualFold(s, "clear") || strings.EqualFold(s, "none") {
-					return nil
-				}
-				_, err := skill.ValidateUpstreamAccess(s)
-				return err
-			}},
-	)
+	}
+	multiUp := len(ups) > 1
+	if !multiUp {
+		curSrc, curMount := "", ""
+		if len(ups) == 1 {
+			curSrc = ups[0].Source
+			curMount = ups[0].Mount
+		}
+		fields = append(fields,
+			formField{key: "upstream", label: "upstream", kind: formText, optional: true, value: curSrc,
+				placeholder: "~/path/to/skill, https://.../skill.md, or empty to clear",
+				validate: func(v string) error {
+					s := strings.TrimSpace(v)
+					if s == "" || strings.EqualFold(s, "clear") || strings.EqualFold(s, "none") {
+						return nil
+					}
+					_, err := skill.ValidateUpstreamAccess(s)
+					return err
+				}},
+			formField{key: "mount", label: "upstream mount", kind: formText, optional: true, value: curMount,
+				placeholder: "references/<id> (default) or '.' for root",
+				validate: func(v string) error {
+					if strings.TrimSpace(v) == "" {
+						return nil
+					}
+					_, err := storage.ValidateSkillUpstreamMount(v)
+					return err
+				}},
+		)
+	}
+	t.form = newForm("edit skill · "+entry.ID, fields...)
 	t.form.SetSize(t.width, t.height)
 	editID := entry.ID
 	t.formSubmit = func(values map[string]string) tea.Cmd {
-		return t.submitEdit(editID, values)
+		return t.submitEdit(editID, values, multiUp)
 	}
 	return t, nil
 }
 
-func (t *skillTab) submitEdit(id string, values map[string]string) tea.Cmd {
+func (t *skillTab) submitEdit(id string, values map[string]string, multiUp bool) tea.Cmd {
 	grp := strings.TrimSpace(values["group"])
 	desc := values["description"]
-	upRaw := strings.TrimSpace(values["upstream"])
-	if strings.EqualFold(upRaw, "clear") || strings.EqualFold(upRaw, "none") {
-		upRaw = ""
-	}
 	opts := skill.EditOptions{
 		ID:          id,
 		Group:       &grp,
 		Description: &desc,
-		UpstreamSet: true,
-		Upstream:    upRaw,
+	}
+	if !multiUp {
+		upRaw := strings.TrimSpace(values["upstream"])
+		if strings.EqualFold(upRaw, "clear") || strings.EqualFold(upRaw, "none") {
+			upRaw = ""
+		}
+		opts.UpstreamSet = true
+		opts.Upstream = upRaw
+		opts.UpstreamMount = strings.TrimSpace(values["mount"])
 	}
 	mgrs := t.mgr
 	return func() tea.Msg {
@@ -904,14 +973,175 @@ func (t *skillTab) submitEdit(id string, values map[string]string) tea.Cmd {
 	}
 }
 
-func (t *skillTab) triggerCheckUpstream(all bool, forPull bool) (Tab, tea.Cmd) {
+func (t *skillTab) enterUpstreams() (Tab, tea.Cmd) {
+	entry := t.currentEntry()
+	if entry == nil {
+		return t, warnToast("no skill selected")
+	}
+	t.upstreamsID = entry.ID
+	t.upstreamsList = entry.EffectiveUpstreams()
+	t.upstreamsIndex = 0
+	t.mode = skillModeUpstreams
+	return t, nil
+}
+
+func (t *skillTab) handleUpstreamsKey(key string) (Tab, tea.Cmd) {
+	switch key {
+	case "esc", "q":
+		t.cancelMode()
+		return t, nil
+	case "up", "k":
+		if len(t.upstreamsList) > 0 {
+			t.upstreamsIndex = clamp(t.upstreamsIndex-1, 0, len(t.upstreamsList)-1)
+		}
+		return t, nil
+	case "down", "j":
+		if len(t.upstreamsList) > 0 {
+			t.upstreamsIndex = clamp(t.upstreamsIndex+1, 0, len(t.upstreamsList)-1)
+		}
+		return t, nil
+	case "n", "a":
+		id := t.upstreamsID
+		t.cancelMode()
+		return t.enterUpstreamAddForm(id)
+	case "e":
+		if t.upstreamsIndex < 0 || t.upstreamsIndex >= len(t.upstreamsList) {
+			return t, warnToast("no upstream selected")
+		}
+		id := t.upstreamsID
+		u := t.upstreamsList[t.upstreamsIndex]
+		t.cancelMode()
+		return t.enterUpstreamEditForm(id, u)
+	case "d":
+		if t.upstreamsIndex < 0 || t.upstreamsIndex >= len(t.upstreamsList) {
+			return t, warnToast("no upstream selected")
+		}
+		id := t.upstreamsID
+		u := t.upstreamsList[t.upstreamsIndex]
+		t.cancelMode()
+		mgrs := t.mgr
+		return t, func() tea.Msg {
+			entry, err := mgrs.Skill.RemoveUpstream(id, u.Name)
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "upstream remove failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "upstream remove "+u.Name)
+			return skillReloadMsg{toast: fmt.Sprintf("unbound %s from %s", u.Name, id), id: id}
+		}
+	case "c":
+		if t.upstreamsIndex < 0 || t.upstreamsIndex >= len(t.upstreamsList) {
+			return t, warnToast("no upstream selected")
+		}
+		u := t.upstreamsList[t.upstreamsIndex]
+		t.cancelMode()
+		return t.triggerCheckUpstream(false, false, []string{u.Name})
+	case "p":
+		if t.upstreamsIndex < 0 || t.upstreamsIndex >= len(t.upstreamsList) {
+			return t, warnToast("no upstream selected")
+		}
+		u := t.upstreamsList[t.upstreamsIndex]
+		t.cancelMode()
+		return t.triggerCheckUpstream(false, true, []string{u.Name})
+	}
+	return t, nil
+}
+
+func (t *skillTab) enterUpstreamAddForm(id string) (Tab, tea.Cmd) {
+	t.form = newForm("add upstream · "+id,
+		formField{key: "name", label: "name", kind: formText, placeholder: "e.g. transit",
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamName(v)
+				return err
+			}},
+		formField{key: "source", label: "source", kind: formText, placeholder: "~/path/to/skill or https://.../skill.md",
+			validate: func(v string) error {
+				s, err := skill.ValidateUpstreamAccess(v)
+				if err != nil {
+					return err
+				}
+				if s == "" {
+					return fmt.Errorf("source is required")
+				}
+				return nil
+			}},
+		formField{key: "mount", label: "mount", kind: formText, optional: true, placeholder: "references/<name> (default) or '.' for root",
+			validate: func(v string) error {
+				if strings.TrimSpace(v) == "" {
+					return nil
+				}
+				_, err := storage.ValidateSkillUpstreamMount(v)
+				return err
+			}},
+	)
+	t.form.SetSize(t.width, t.height)
+	mgrs := t.mgr
+	t.formSubmit = func(values map[string]string) tea.Cmd {
+		spec := storage.SkillUpstream{
+			Name:   strings.TrimSpace(values["name"]),
+			Source: strings.TrimSpace(values["source"]),
+			Mount:  strings.TrimSpace(values["mount"]),
+		}
+		return func() tea.Msg {
+			entry, err := mgrs.Skill.AddUpstream(id, spec)
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "upstream add failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+			}
+			bound, _ := entry.FindUpstream(spec.Name)
+			recordAudit(mgrs, session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "upstream add "+bound.Name)
+			return skillReloadMsg{toast: fmt.Sprintf("bound %s [%s] to %s", bound.Name, bound.Mount, id), id: id}
+		}
+	}
+	return t, nil
+}
+
+func (t *skillTab) enterUpstreamEditForm(id string, u storage.SkillUpstream) (Tab, tea.Cmd) {
+	t.form = newForm("edit upstream · "+id+"/"+u.Name,
+		formField{key: "source", label: "source", kind: formText, value: u.Source,
+			validate: func(v string) error {
+				s, err := skill.ValidateUpstreamAccess(v)
+				if err != nil {
+					return err
+				}
+				if s == "" {
+					return fmt.Errorf("source is required")
+				}
+				return nil
+			}},
+		formField{key: "mount", label: "mount", kind: formText, value: u.Mount,
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamMount(v)
+				return err
+			}},
+	)
+	t.form.SetSize(t.width, t.height)
+	mgrs := t.mgr
+	upName := u.Name
+	t.formSubmit = func(values map[string]string) tea.Cmd {
+		src := strings.TrimSpace(values["source"])
+		mnt := strings.TrimSpace(values["mount"])
+		return func() tea.Msg {
+			entry, err := mgrs.Skill.EditUpstream(id, upName, &src, &mnt)
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "upstream edit failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "upstream edit "+upName)
+			return skillReloadMsg{toast: fmt.Sprintf("updated upstream %s on %s", upName, id), id: id}
+		}
+	}
+	return t, nil
+}
+
+func (t *skillTab) triggerCheckUpstream(all bool, forPull bool, filter []string) (Tab, tea.Cmd) {
 	if t.mgr.Skill == nil {
 		return t, warnToast("skill manager unavailable")
 	}
 	var ids []string
 	if all {
 		for _, e := range t.entries {
-			if e.Upstream != "" {
+			if e.HasUpstreams() {
 				ids = append(ids, e.ID)
 			}
 		}
@@ -923,8 +1153,8 @@ func (t *skillTab) triggerCheckUpstream(all bool, forPull bool) (Tab, tea.Cmd) {
 		if entry == nil {
 			return t, warnToast("no skill selected")
 		}
-		if entry.Upstream == "" {
-			return t, warnToast(entry.ID + " has no upstream (press e to bind)")
+		if !entry.HasUpstreams() {
+			return t, warnToast(entry.ID + " has no upstream (press m to bind)")
 		}
 		ids = []string{entry.ID}
 	}
@@ -933,7 +1163,10 @@ func (t *skillTab) triggerCheckUpstream(all bool, forPull bool) (Tab, tea.Cmd) {
 	return t, func() tea.Msg {
 		results := make([]*skill.UpstreamCheckResult, 0, len(ids))
 		for _, id := range ids {
-			res, err := mgrs.Skill.CheckUpstream(context.Background(), id, fetchOpts)
+			res, err := mgrs.Skill.CheckUpstreamWithOptions(context.Background(), id, skill.CheckOptions{
+				Fetch:     fetchOpts,
+				Upstreams: filter,
+			})
 			if err != nil {
 				results = append(results, &skill.UpstreamCheckResult{
 					ID:     id,
@@ -948,6 +1181,7 @@ func (t *skillTab) triggerCheckUpstream(all bool, forPull bool) (Tab, tea.Cmd) {
 			results: results,
 			single:  !all,
 			forPull: forPull,
+			filter:  filter,
 		}
 	}
 }
@@ -959,17 +1193,21 @@ func (t *skillTab) handleUpstreamChecked(msg skillUpstreamCheckedMsg) (Tab, tea.
 	if t.upstreamStatus == nil {
 		t.upstreamStatus = map[string]*skill.UpstreamCheckResult{}
 	}
-	for _, r := range msg.results {
-		t.upstreamStatus[r.ID] = r
+	if len(msg.filter) == 0 {
+		for _, r := range msg.results {
+			t.upstreamStatus[r.ID] = r
+		}
 	}
 	if msg.forPull && len(msg.results) == 1 {
 		r := msg.results[0]
-		switch r.Status {
-		case skill.UpstreamOutdated:
+		if r.HasActionableUpdates(true) {
 			t.pullPlan = r
+			t.pullFilter = msg.filter
 			t.pendingID = r.ID
 			t.mode = skillModePullPlan
 			return t, nil
+		}
+		switch r.Status {
 		case skill.UpstreamUpToDate:
 			return t, okToast(r.ID + " is up-to-date with upstream")
 		case skill.UpstreamMissing:
@@ -987,27 +1225,31 @@ func (t *skillTab) handleUpstreamChecked(msg skillUpstreamCheckedMsg) (Tab, tea.
 			return t, okToast(r.ID + ": up-to-date")
 		case skill.UpstreamOutdated:
 			return t, warnToast(fmt.Sprintf("%s: outdated (%s -> %s, %s; press p to pull)", r.ID, r.CurrentVersion, r.NextVersion, r.Diff.Summary()))
+		case skill.UpstreamConflict:
+			return t, warnToast(fmt.Sprintf("%s: conflict on locally modified mount (%s; press p then F to force)", r.ID, r.Diff.Summary()))
 		case skill.UpstreamMissing:
 			return t, warnToast(r.ID + ": upstream missing")
 		default:
 			return t, warnToast(r.ID + ": " + r.Error)
 		}
 	}
-	var okN, outN, missN, errN int
+	var okN, outN, confN, missN, errN int
 	for _, r := range msg.results {
 		switch r.Status {
 		case skill.UpstreamUpToDate:
 			okN++
 		case skill.UpstreamOutdated:
 			outN++
+		case skill.UpstreamConflict:
+			confN++
 		case skill.UpstreamMissing:
 			missN++
 		case skill.UpstreamError:
 			errN++
 		}
 	}
-	summary := fmt.Sprintf("upstream: %d up-to-date, %d outdated, %d missing, %d error", okN, outN, missN, errN)
-	if outN > 0 || errN > 0 || missN > 0 {
+	summary := fmt.Sprintf("upstream: %d up-to-date, %d outdated, %d conflict, %d missing, %d error", okN, outN, confN, missN, errN)
+	if outN > 0 || confN > 0 || errN > 0 || missN > 0 {
 		return t, warnToast(summary)
 	}
 	return t, okToast(summary)
@@ -1018,19 +1260,26 @@ func (t *skillTab) handlePullPlanKey(key string) (Tab, tea.Cmd) {
 	case "esc", "n":
 		t.cancelMode()
 		return t, nil
-	case "enter", "y":
+	case "enter", "y", "F":
+		force := key == "F"
 		plan := t.pullPlan
+		filter := t.pullFilter
 		if plan == nil {
 			t.cancelMode()
 			return t, nil
+		}
+		if !force && !plan.HasActionableUpdates(false) {
+			return t, warnToast("all updates have local conflicts; press F to force overwrite or esc to cancel")
 		}
 		t.cancelMode()
 		mgrs := t.mgr
 		fetchOpts := t.fetchOptions()
 		return t, func() tea.Msg {
 			res, err := mgrs.Skill.PullUpstream(context.Background(), plan.ID, skill.PullOptions{
-				Fetch:    fetchOpts,
-				Prepared: plan,
+				Fetch:     fetchOpts,
+				Upstreams: filter,
+				Force:     force,
+				Prepared:  plan,
 			})
 			if err != nil {
 				recordAudit(mgrs, session.AuditOpSkill, "skill:"+plan.ID, false, "pull failed")
@@ -1106,16 +1355,23 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 		"description: "+detail.Entry.Description,
 		archiveLine,
 	)
-	if detail.Entry.Upstream != "" {
-		lines = append(lines, "upstream: "+detail.Entry.Upstream)
+	if ups := detail.Entry.EffectiveUpstreams(); len(ups) > 0 {
+		lines = append(lines, fmt.Sprintf("upstreams (%d):", len(ups)))
+		stMap := map[string]skill.UpstreamItemCheckResult{}
 		if st, ok := t.upstreamStatus[detail.Entry.ID]; ok && st != nil {
-			stLine := "upstream status: " + string(st.Status)
-			if st.Status == skill.UpstreamOutdated {
-				stLine += fmt.Sprintf(" (%s -> %s, %s)", st.CurrentVersion, st.NextVersion, st.Diff.Summary())
-			} else if st.Error != "" {
-				stLine += " (" + st.Error + ")"
+			for _, it := range st.Upstreams {
+				stMap[it.Name] = it
 			}
-			lines = append(lines, stLine)
+		}
+		for _, u := range ups {
+			uLine := fmt.Sprintf("  - %s [%s] <- %s", u.Name, u.Mount, u.Source)
+			if u.LastSyncedVersion != "" {
+				uLine += " (synced: " + u.LastSyncedVersion + ")"
+			}
+			if it, ok := stMap[u.Name]; ok {
+				uLine += " [" + string(it.Status) + "]"
+			}
+			lines = append(lines, uLine)
 		}
 	}
 	if len(detail.Entry.Versions) > 0 {
@@ -1407,6 +1663,8 @@ func (t *skillTab) View() string {
 		overlay = t.renderPullPlan()
 	case t.mode == skillModeVersions:
 		overlay = t.renderVersions()
+	case t.mode == skillModeUpstreams:
+		overlay = t.renderUpstreams()
 	}
 	body := t.renderPanes()
 	if overlay != "" {
@@ -1452,6 +1710,25 @@ func (t *skillTab) renderPlan() string {
 		"enter/y confirm · esc/n cancel")
 }
 
+func (t *skillTab) renderUpstreams() string {
+	var b strings.Builder
+	if len(t.upstreamsList) == 0 {
+		b.WriteString("(no upstreams bound; press n/a to add one)")
+	} else {
+		for i, u := range t.upstreamsList {
+			line := fmt.Sprintf("%s [%s] <- %s", u.Name, u.Mount, u.Source)
+			if u.LastSyncedVersion != "" {
+				line += " (" + u.LastSyncedVersion + ")"
+			}
+			b.WriteString(cursorLine(truncateWidth(line, maxInt(t.width-12, 24)), i == t.upstreamsIndex))
+			b.WriteByte('\n')
+		}
+	}
+	return modalBox(t.width, t.height, "upstreams · "+t.upstreamsID,
+		strings.TrimRight(b.String(), "\n"),
+		"n/a add · e edit · d unbind · c check · p pull · esc close")
+}
+
 func (t *skillTab) renderPullPlan() string {
 	p := t.pullPlan
 	if p == nil {
@@ -1463,9 +1740,15 @@ func (t *skillTab) renderPullPlan() string {
 		cur = "(unversioned)"
 	}
 	fmt.Fprintf(&b, "skill: %s [%s]\n", p.ID, p.Group)
-	fmt.Fprintf(&b, "upstream: %s\n", p.Upstream)
 	fmt.Fprintf(&b, "version: %s -> %s\n", cur, p.NextVersion)
 	fmt.Fprintf(&b, "changes: %s\n", p.Diff.Summary())
+	for _, u := range p.Upstreams {
+		tag := string(u.Status)
+		if u.LocalModified {
+			tag = "conflict (local-modified)"
+		}
+		fmt.Fprintf(&b, "  - [%s] %s [%s] <- %s\n", tag, u.Name, u.Mount, u.Source)
+	}
 	if len(p.Diff.Added) > 0 {
 		fmt.Fprintf(&b, "  + %s\n", strings.Join(p.Diff.Added, ", "))
 	}
@@ -1475,9 +1758,12 @@ func (t *skillTab) renderPullPlan() string {
 	if len(p.Diff.Removed) > 0 {
 		fmt.Fprintf(&b, "  - %s\n", strings.Join(p.Diff.Removed, ", "))
 	}
-	fmt.Fprintln(&b, "metadata, extra_info, and prior version snapshots are preserved.")
-	return modalBox(t.width, t.height, "pull upstream · "+p.ID, strings.TrimRight(b.String(), "\n"),
-		"enter/y confirm · esc/n cancel")
+	fmt.Fprintln(&b, "parent root files, metadata, extra_info, and prior snapshots are preserved.")
+	footer := "enter/y confirm · esc/n cancel"
+	if p.HasConflicts() {
+		footer = "enter/y pull non-conflicts · F force overwrite conflicts · esc/n cancel"
+	}
+	return modalBox(t.width, t.height, "pull upstream · "+p.ID, strings.TrimRight(b.String(), "\n"), footer)
 }
 
 func (t *skillTab) renderPanes() string {
@@ -1567,12 +1853,17 @@ func (t *skillTab) skillLines(width int) []string {
 		if e.CurrentVersion != "" {
 			name += "@" + e.CurrentVersion
 		}
-		if e.Upstream != "" {
+		if ups := e.EffectiveUpstreams(); len(ups) > 0 {
 			badge := " [up]"
+			if len(ups) > 1 {
+				badge = fmt.Sprintf(" [up×%d]", len(ups))
+			}
 			if st, ok := t.upstreamStatus[e.ID]; ok && st != nil {
 				switch st.Status {
 				case skill.UpstreamOutdated:
 					badge = " [↑" + st.NextVersion + "]"
+				case skill.UpstreamConflict:
+					badge = " [!conf]"
 				case skill.UpstreamUpToDate:
 					badge = " [=up]"
 				case skill.UpstreamMissing:

@@ -662,8 +662,13 @@ func TestSkillUpstreamValidationAndIndexNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSkillIndex: %v", err)
 	}
-	if loaded.Skills["vanta"].Upstream != "https://vanta.lan/skill.md" {
-		t.Fatalf("loaded upstream = %q", loaded.Skills["vanta"].Upstream)
+	vanta := loaded.Skills["vanta"]
+	if vanta.Upstream != "" {
+		t.Fatalf("legacy Upstream should be normalized to empty, got %q", vanta.Upstream)
+	}
+	if len(vanta.Upstreams) != 1 || vanta.Upstreams[0].Name != "vanta" ||
+		vanta.Upstreams[0].Source != "https://vanta.lan/skill.md" || vanta.Upstreams[0].Mount != SkillUpstreamRootMount {
+		t.Fatalf("legacy upstream migration mismatch: %+v", vanta.Upstreams)
 	}
 
 	bad := NewSkillIndex()
@@ -673,5 +678,137 @@ func TestSkillUpstreamValidationAndIndexNormalization(t *testing.T) {
 	}
 	if err := mgr.SaveSkillIndex(bad); err == nil {
 		t.Fatal("SaveSkillIndex should reject upstream with userinfo")
+	}
+}
+
+func TestSkillMultiUpstreamsValidationAndNormalization(t *testing.T) {
+	mgr, _ := setupTestManager(t)
+	now := time.Now()
+	sha := strings.Repeat("a", 64)
+
+	idx := NewSkillIndex()
+	idx.Skills["publish"] = SkillEntry{
+		ID: "publish",
+		Upstreams: []SkillUpstream{
+			{Name: "transit", Source: "https://transit.lan/skill.md", Mount: ""},
+			{Name: "solo-blog", Source: "~/code/repos/solo-blog/", Mount: "references/solo-blog/", LastSyncedSHA256: sha, LastSyncedVersion: "1.2.0"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := mgr.SaveSkillIndex(idx); err != nil {
+		t.Fatalf("SaveSkillIndex multi upstreams: %v", err)
+	}
+	loaded, err := mgr.LoadSkillIndex()
+	if err != nil {
+		t.Fatalf("LoadSkillIndex: %v", err)
+	}
+	ups := loaded.Skills["publish"].Upstreams
+	if len(ups) != 2 {
+		t.Fatalf("len(upstreams) = %d, want 2", len(ups))
+	}
+	// 按 Name 字典序排序，默认 Mount 补齐且去尾斜杠
+	if ups[0].Name != "solo-blog" || ups[0].Mount != "references/solo-blog" || ups[0].LastSyncedSHA256 != sha || ups[0].LastSyncedVersion != "1.2.0" {
+		t.Fatalf("ups[0] = %+v", ups[0])
+	}
+	if ups[1].Name != "transit" || ups[1].Mount != "references/transit" {
+		t.Fatalf("ups[1] = %+v", ups[1])
+	}
+
+	badCases := []struct {
+		name  string
+		entry SkillEntry
+	}{
+		{
+			name: "legacy and new both set",
+			entry: SkillEntry{
+				ID:        "x",
+				Upstream:  "https://a.lan/skill.md",
+				Upstreams: []SkillUpstream{{Name: "a", Source: "https://a.lan/skill.md", Mount: "references/a"}},
+			},
+		},
+		{
+			name: "duplicate name case-insensitive",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "Transit", Source: "https://a.lan/skill.md", Mount: "references/a"},
+					{Name: "transit", Source: "https://b.lan/skill.md", Mount: "references/b"},
+				},
+			},
+		},
+		{
+			name: "root mount mixed with sub mount",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "."},
+					{Name: "b", Source: "https://b.lan/skill.md", Mount: "references/b"},
+				},
+			},
+		},
+		{
+			name: "overlapping mounts equal",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "references/shared"},
+					{Name: "b", Source: "https://b.lan/skill.md", Mount: "references/Shared"},
+				},
+			},
+		},
+		{
+			name: "overlapping mounts ancestor",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "references/a"},
+					{Name: "b", Source: "https://b.lan/skill.md", Mount: "references/a/sub"},
+				},
+			},
+		},
+		{
+			name: "invalid mount traversal",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "../escape"},
+				},
+			},
+		},
+		{
+			name: "invalid mount absolute",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "/abs/dir"},
+				},
+			},
+		},
+		{
+			name: "invalid mount SKILL.md",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "SKILL.md"},
+				},
+			},
+		},
+		{
+			name: "invalid last_synced_sha256",
+			entry: SkillEntry{
+				ID: "x",
+				Upstreams: []SkillUpstream{
+					{Name: "a", Source: "https://a.lan/skill.md", Mount: "references/a", LastSyncedSHA256: "not-hex"},
+				},
+			},
+		},
+	}
+	for _, tc := range badCases {
+		badIdx := NewSkillIndex()
+		badIdx.Skills[tc.entry.ID] = tc.entry
+		if err := mgr.SaveSkillIndex(badIdx); err == nil {
+			t.Errorf("SaveSkillIndex(%s): expected error, got nil", tc.name)
+		}
 	}
 }

@@ -1,7 +1,6 @@
 package skill
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -40,25 +39,26 @@ const (
 	UpstreamKindHTTP UpstreamKind = "http"
 )
 
-// UpstreamStatus 表示 check-upstream 对单条 skill 的检查结论。
+// UpstreamStatus 表示 check-upstream 对单条上游或整条 skill 的检查结论。
 type UpstreamStatus string
 
 const (
 	UpstreamUpToDate   UpstreamStatus = "up-to-date"
 	UpstreamOutdated   UpstreamStatus = "outdated"
+	UpstreamConflict   UpstreamStatus = "conflict"
 	UpstreamNoUpstream UpstreamStatus = "no-upstream"
 	UpstreamMissing    UpstreamStatus = "missing"
 	UpstreamError      UpstreamStatus = "error"
 )
 
-// ArchiveDiff 描述两个归档之间的文件差异（路径均为相对 skill 根的正斜杠路径）。
+// ArchiveDiff 描述两个归档或子树之间的文件差异（路径均为相对 skill 根的正斜杠路径）。
 type ArchiveDiff struct {
 	Added    []string `json:"added,omitempty"`
 	Modified []string `json:"modified,omitempty"`
 	Removed  []string `json:"removed,omitempty"`
 }
 
-// Empty 报告两个归档内容是否完全一致。
+// Empty 报告内容是否完全一致。
 func (d ArchiveDiff) Empty() bool {
 	return len(d.Added) == 0 && len(d.Modified) == 0 && len(d.Removed) == 0
 }
@@ -68,56 +68,126 @@ func (d ArchiveDiff) Summary() string {
 	return fmt.Sprintf("+%d ~%d -%d", len(d.Added), len(d.Modified), len(d.Removed))
 }
 
+func mergeArchiveDiffs(diffs ...ArchiveDiff) ArchiveDiff {
+	var out ArchiveDiff
+	for _, d := range diffs {
+		out.Added = append(out.Added, d.Added...)
+		out.Modified = append(out.Modified, d.Modified...)
+		out.Removed = append(out.Removed, d.Removed...)
+	}
+	sort.Strings(out.Added)
+	sort.Strings(out.Modified)
+	sort.Strings(out.Removed)
+	return out
+}
+
 // FetchOptions 控制上游拉取的运行时覆盖（测试或自定义环境使用）。
 type FetchOptions struct {
 	HTTPClient *http.Client
 	HomeDir    string
 }
 
-// FetchedUpstream 是从上游拉取、打包并通过 Validate 校验的归档。
+// CheckOptions 控制 CheckUpstreamWithOptions 的检查行为。
+type CheckOptions struct {
+	Fetch     FetchOptions
+	Upstreams []string // 可选：仅检查指定名称的上游子集
+}
+
+// FetchedUpstream 是从上游拉取、打包并通过安全校验的归档。
 type FetchedUpstream struct {
-	Archive []byte
-	Parsed  *Archive
-	SHA256  string
+	Archive       []byte
+	Parsed        *Archive
+	Files         map[string][]byte
+	ExecModes     map[string]bool
+	SHA256        string
+	SubtreeSHA256 string
 	// Version 是上游声明的版本（优先 SKILL.md frontmatter，次选 HTTP X-Skill-Version 头）。
 	Version string
 }
 
-// UpstreamCheckResult 描述对一条 skill 的上游对账结果。
-type UpstreamCheckResult struct {
-	ID              string         `json:"id"`
-	Group           string         `json:"group"`
-	Upstream        string         `json:"upstream,omitempty"`
+// UpstreamItemCheckResult 描述单个 (name, source, mount) 上游的对账结果。
+type UpstreamItemCheckResult struct {
+	Name            string         `json:"name"`
+	Source          string         `json:"source"`
+	Mount           string         `json:"mount"`
 	Status          UpstreamStatus `json:"status"`
-	CurrentVersion  string         `json:"current_version,omitempty"`
 	UpstreamVersion string         `json:"upstream_version,omitempty"`
-	NextVersion     string         `json:"next_version,omitempty"`
 	CurrentSHA256   string         `json:"current_sha256,omitempty"`
 	UpstreamSHA256  string         `json:"upstream_sha256,omitempty"`
+	LastSyncedSHA   string         `json:"last_synced_sha256,omitempty"`
+	LocalModified   bool           `json:"local_modified,omitempty"`
 	Diff            ArchiveDiff    `json:"diff,omitempty"`
 	Error           string         `json:"error,omitempty"`
 
-	checkedArchive []byte
+	fetchedFiles map[string][]byte
+	fetchedExec  map[string]bool
+}
+
+// UpstreamCheckResult 描述对一条 skill（含其 0~N 个上游）的汇总对账结果。
+type UpstreamCheckResult struct {
+	ID              string                    `json:"id"`
+	Group           string                    `json:"group"`
+	Upstream        string                    `json:"upstream,omitempty"`
+	Status          UpstreamStatus            `json:"status"`
+	CurrentVersion  string                    `json:"current_version,omitempty"`
+	UpstreamVersion string                    `json:"upstream_version,omitempty"`
+	NextVersion     string                    `json:"next_version,omitempty"`
+	CurrentSHA256   string                    `json:"current_sha256,omitempty"`
+	UpstreamSHA256  string                    `json:"upstream_sha256,omitempty"`
+	Diff            ArchiveDiff               `json:"diff,omitempty"`
+	Error           string                    `json:"error,omitempty"`
+	Upstreams       []UpstreamItemCheckResult `json:"upstreams,omitempty"`
+}
+
+// HasActionableUpdates 报告在给定的 force 策略下是否存在可拉取更新的上游。
+func (r *UpstreamCheckResult) HasActionableUpdates(force bool) bool {
+	if r == nil {
+		return false
+	}
+	for _, it := range r.Upstreams {
+		if it.Status == UpstreamOutdated || (force && it.Status == UpstreamConflict) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasConflicts 报告是否存在本地修改冲突的上游。
+func (r *UpstreamCheckResult) HasConflicts() bool {
+	if r == nil {
+		return false
+	}
+	for _, it := range r.Upstreams {
+		if it.Status == UpstreamConflict {
+			return true
+		}
+	}
+	return false
 }
 
 // PullOptions 控制 PullUpstream 的写入行为。
 type PullOptions struct {
-	Fetch    FetchOptions
-	Version  string // 可选：显式指定本次 pull 写入的版本号
-	Note     string // 可选：本次 pull 版本说明
-	Prepared *UpstreamCheckResult
+	Fetch     FetchOptions
+	Upstreams []string // 可选：仅拉取指定名称的上游子集
+	Force     bool     // 允许覆盖本地已修改（conflict）的挂载子树
+	Version   string   // 可选：显式指定本次 pull 写入的父版本号
+	Note      string   // 可选：本次 pull 版本说明
+	Prepared  *UpstreamCheckResult
 }
 
 // UpstreamPullResult 描述一次上游拉取写入的结果。
 type UpstreamPullResult struct {
-	ID              string              `json:"id"`
-	Group           string              `json:"group"`
-	Upstream        string              `json:"upstream"`
-	Updated         bool                `json:"updated"`
-	PreviousVersion string              `json:"previous_version,omitempty"`
-	NewVersion      string              `json:"new_version,omitempty"`
-	Diff            ArchiveDiff         `json:"diff,omitempty"`
-	Entry           *storage.SkillEntry `json:"-"`
+	ID               string              `json:"id"`
+	Group            string              `json:"group"`
+	Upstream         string              `json:"upstream,omitempty"`
+	Updated          bool                `json:"updated"`
+	PreviousVersion  string              `json:"previous_version,omitempty"`
+	NewVersion       string              `json:"new_version,omitempty"`
+	Diff             ArchiveDiff         `json:"diff,omitempty"`
+	UpdatedUpstreams []string            `json:"updated_upstreams,omitempty"`
+	SkippedConflicts []string            `json:"skipped_conflicts,omitempty"`
+	SkippedMissing   []string            `json:"skipped_missing,omitempty"`
+	Entry            *storage.SkillEntry `json:"-"`
 }
 
 // ClassifyUpstream 判断已校验的 upstream 属于本地路径还是 HTTP(S) URL。
@@ -201,26 +271,43 @@ func expandUpstreamPath(homeDir, raw string) (string, error) {
 	return filepath.FromSlash(raw), nil
 }
 
-// FetchUpstream 拉取指定上游源（本地目录/单文件或 HTTP(S) SKILL.md），打包为确定性 tar.gz 并校验 name == id。
+// FetchUpstream 拉取单根模式上游源并校验 frontmatter name == id（兼容旧调用入口）。
 func FetchUpstream(ctx context.Context, upstream, id string, opts FetchOptions) (*FetchedUpstream, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
 		return nil, err
 	}
-	norm, err := ValidateUpstreamAccess(upstream)
+	spec := storage.SkillUpstream{
+		Name:   id,
+		Source: upstream,
+		Mount:  storage.SkillUpstreamRootMount,
+	}
+	return FetchUpstreamSpec(ctx, id, spec, opts)
+}
+
+// FetchUpstreamSpec 拉取单条 (name, source, mount) 上游源：
+//   - Mount == "."：强校验 Validate(archive, parentID)（frontmatter name == parentID）；
+//   - Mount != "."（reference skill）：执行 Inspect 白名单安全校验并提取文件与可选 version，
+//     不强求 frontmatter name 等于父 skill id 或 upstream.Name。
+func FetchUpstreamSpec(ctx context.Context, parentID string, spec storage.SkillUpstream, opts FetchOptions) (*FetchedUpstream, error) {
+	if err := storage.ValidateSkillID(parentID); err != nil {
+		return nil, err
+	}
+	normSpec, err := storage.NormalizeSkillUpstream(spec)
 	if err != nil {
 		return nil, err
 	}
-	if norm == "" {
-		return nil, fmt.Errorf("skill %q has no upstream configured", id)
+	normSource, err := ValidateUpstreamAccess(normSpec.Source)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
-		archive     []byte
-		headerVer   string
+		archive   []byte
+		headerVer string
 	)
-	switch ClassifyUpstream(norm) {
+	switch ClassifyUpstream(normSource) {
 	case UpstreamKindPath:
-		expanded, err := expandUpstreamPath(opts.HomeDir, norm)
+		expanded, err := expandUpstreamPath(opts.HomeDir, normSource)
 		if err != nil {
 			return nil, err
 		}
@@ -232,48 +319,69 @@ func FetchUpstream(ctx context.Context, upstream, id string, opts FetchOptions) 
 		}
 		archive, err = PackPath(expanded)
 		if err != nil {
-			return nil, fmt.Errorf("pack upstream %q: %w", norm, err)
+			return nil, fmt.Errorf("pack upstream %q: %w", normSource, err)
 		}
 	case UpstreamKindHTTP:
-		body, hdrVer, err := fetchUpstreamHTTP(ctx, norm, opts.HTTPClient)
+		body, hdrVer, err := fetchUpstreamHTTP(ctx, normSource, opts.HTTPClient)
 		if err != nil {
 			return nil, err
 		}
 		headerVer = hdrVer
 		archive, err = PackSingleSkillMD(body)
 		if err != nil {
-			return nil, fmt.Errorf("pack upstream %q: %w", norm, err)
+			return nil, fmt.Errorf("pack upstream %q: %w", normSource, err)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported upstream %q", upstream)
+		return nil, fmt.Errorf("unsupported upstream %q", spec.Source)
 	}
 
-	parsed, err := Validate(archive, id)
+	var parsed *Archive
+	if normSpec.IsRoot() {
+		parsed, err = Validate(archive, parentID)
+		if err != nil {
+			return nil, fmt.Errorf("validate upstream %q: %w", normSource, err)
+		}
+	} else {
+		parsed, err = Inspect(archive)
+		if err != nil {
+			return nil, fmt.Errorf("validate upstream %q: %w", normSource, err)
+		}
+	}
+
+	_, files, execModes, err := ReadArchiveFilesWithModes(archive)
 	if err != nil {
-		return nil, fmt.Errorf("validate upstream %q: %w", norm, err)
+		return nil, fmt.Errorf("read upstream archive %q: %w", normSource, err)
 	}
 
 	ver := ParseVersion(parsed.SkillMD)
 	if ver != "" {
 		normVer, verr := storage.ValidateSkillVersion(ver)
 		if verr != nil {
-			return nil, fmt.Errorf("upstream SKILL.md frontmatter version: %w", verr)
+			if normSpec.IsRoot() {
+				return nil, fmt.Errorf("upstream SKILL.md frontmatter version: %w", verr)
+			}
+			ver = ""
+		} else if normSpec.IsRoot() && len(parentID)+1+len(normVer) > storage.MaxSkillStorageKeyLen {
+			return nil, fmt.Errorf("upstream version storage key %q exceeds %d bytes", storage.SkillVersionStorageKey(parentID, normVer), storage.MaxSkillStorageKeyLen)
+		} else {
+			ver = normVer
 		}
-		if len(id)+1+len(normVer) > storage.MaxSkillStorageKeyLen {
-			return nil, fmt.Errorf("upstream version storage key %q exceeds %d bytes", storage.SkillVersionStorageKey(id, normVer), storage.MaxSkillStorageKeyLen)
-		}
-		ver = normVer
-	} else if headerVer != "" {
-		if normVer, verr := storage.ValidateSkillVersion(headerVer); verr == nil && len(id)+1+len(normVer) <= storage.MaxSkillStorageKeyLen {
+	}
+	if ver == "" && headerVer != "" {
+		if normVer, verr := storage.ValidateSkillVersion(headerVer); verr == nil &&
+			(!normSpec.IsRoot() || len(parentID)+1+len(normVer) <= storage.MaxSkillStorageKeyLen) {
 			ver = normVer
 		}
 	}
 
 	return &FetchedUpstream{
-		Archive: archive,
-		Parsed:  parsed,
-		SHA256:  sha256Hex(archive),
-		Version: ver,
+		Archive:       archive,
+		Parsed:        parsed,
+		Files:         files,
+		ExecModes:     execModes,
+		SHA256:        sha256Hex(archive),
+		SubtreeSHA256: SubtreeHash(files, execModes),
+		Version:       ver,
 	}, nil
 }
 
@@ -338,55 +446,22 @@ func DiffArchives(currentArchive, upstreamArchive []byte) (bool, ArchiveDiff, er
 		sha256Hex(currentArchive) == sha256Hex(upstreamArchive) {
 		return false, ArchiveDiff{}, nil
 	}
-	curInfo, curFiles, err := ReadArchiveFiles(currentArchive)
+	_, curFiles, curExec, err := ReadArchiveFilesWithModes(currentArchive)
 	if err != nil {
 		return false, ArchiveDiff{}, fmt.Errorf("read current archive: %w", err)
 	}
-	upInfo, upFiles, err := ReadArchiveFiles(upstreamArchive)
+	_, upFiles, upExec, err := ReadArchiveFilesWithModes(upstreamArchive)
 	if err != nil {
 		return false, ArchiveDiff{}, fmt.Errorf("read upstream archive: %w", err)
 	}
-
-	curExec := map[string]bool{}
-	for _, e := range curInfo.Entries {
-		if !e.Dir {
-			curExec[e.Path] = e.Mode&0o111 != 0
-		}
-	}
-	upExec := map[string]bool{}
-	for _, e := range upInfo.Entries {
-		if !e.Dir {
-			upExec[e.Path] = e.Mode&0o111 != 0
-		}
-	}
-
-	var diff ArchiveDiff
-	for path, upData := range upFiles {
-		curData, ok := curFiles[path]
-		if !ok {
-			diff.Added = append(diff.Added, path)
-			continue
-		}
-		if !bytes.Equal(curData, upData) || curExec[path] != upExec[path] {
-			diff.Modified = append(diff.Modified, path)
-		}
-	}
-	for path := range curFiles {
-		if _, ok := upFiles[path]; !ok {
-			diff.Removed = append(diff.Removed, path)
-		}
-	}
-	sort.Strings(diff.Added)
-	sort.Strings(diff.Modified)
-	sort.Strings(diff.Removed)
-	return !diff.Empty(), diff, nil
+	changed, diff := DiffFileMaps(curFiles, upFiles, curExec, upExec, "")
+	return changed, diff, nil
 }
 
 // resolvePullVersion 计算 pull 写入时使用的版本号，保证绝不静默覆盖既有历史快照：
 //  1. 显式 --version 优先（若已存在则报错，避免误覆历史快照）；
-//  2. 上游声明版本尚不存在于历史快照时直接采用；
-//  3. 上游声明版本已存在（上游改内容未 bump 版本号）时顺延为 <ver>-2 / <ver>-3...；
-//  4. 上游未声明版本时采用 nextAutoVersion（v1 -> v2 -> ...）。
+//  2. 单根模式下，上游声明版本尚不存在于历史快照时直接采用，已存在则顺延为 <ver>-2 / <ver>-3...；
+//  3. Reference 模式或上游未声明版本时采用 nextAutoVersion（v1 -> v2 -> ...）。
 func resolvePullVersion(existing storage.SkillEntry, upstreamVer, explicitVer string) (string, error) {
 	if explicitVer != "" {
 		ver, err := storage.ValidateSkillVersion(explicitVer)
@@ -401,7 +476,7 @@ func resolvePullVersion(existing storage.SkillEntry, upstreamVer, explicitVer st
 		}
 		return ver, nil
 	}
-	if upstreamVer != "" {
+	if existing.IsRootUpstream() && upstreamVer != "" {
 		if _, dup := existing.FindVersion(upstreamVer); !dup {
 			return upstreamVer, nil
 		}
@@ -418,8 +493,76 @@ func resolvePullVersion(existing storage.SkillEntry, upstreamVer, explicitVer st
 	return nextAutoVersion(existing.Versions), nil
 }
 
-// CheckUpstream 只读检查单条 skill 的上游与当前 vault 活跃版的差异。
+func filterSkillUpstreams(all []storage.SkillUpstream, names []string) ([]storage.SkillUpstream, error) {
+	if len(names) == 0 {
+		return all, nil
+	}
+	byName := make(map[string]storage.SkillUpstream, len(all))
+	for _, u := range all {
+		byName[u.Name] = u
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]storage.SkillUpstream, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		u, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("upstream %q not found", name)
+		}
+		seen[name] = true
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func aggregateUpstreamStatus(items []UpstreamItemCheckResult) (UpstreamStatus, string) {
+	if len(items) == 0 {
+		return UpstreamNoUpstream, ""
+	}
+	var hasErr, hasConflict, hasOutdated, hasMissing bool
+	var firstErr, firstMissing string
+	for _, it := range items {
+		switch it.Status {
+		case UpstreamError:
+			hasErr = true
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("%s: %s", it.Name, it.Error)
+			}
+		case UpstreamConflict:
+			hasConflict = true
+		case UpstreamOutdated:
+			hasOutdated = true
+		case UpstreamMissing:
+			hasMissing = true
+			if firstMissing == "" {
+				firstMissing = fmt.Sprintf("%s: %s", it.Name, it.Error)
+			}
+		}
+	}
+	switch {
+	case hasErr:
+		return UpstreamError, firstErr
+	case hasConflict:
+		return UpstreamConflict, ""
+	case hasOutdated:
+		return UpstreamOutdated, ""
+	case hasMissing:
+		return UpstreamMissing, firstMissing
+	default:
+		return UpstreamUpToDate, ""
+	}
+}
+
+// CheckUpstream 只读检查单条 skill 全部绑定上游与当前 vault 活跃版的差异。
 func (m *Manager) CheckUpstream(ctx context.Context, id string, opts FetchOptions) (*UpstreamCheckResult, error) {
+	return m.CheckUpstreamWithOptions(ctx, id, CheckOptions{Fetch: opts})
+}
+
+// CheckUpstreamWithOptions 只读检查单条 skill 的全部或指定上游与当前 vault 活跃版的差异。
+func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts CheckOptions) (*UpstreamCheckResult, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
 		return nil, err
 	}
@@ -427,57 +570,133 @@ func (m *Manager) CheckUpstream(ctx context.Context, id string, opts FetchOption
 	if err != nil {
 		return nil, err
 	}
+	allUpstreams := entry.EffectiveUpstreams()
 	res := &UpstreamCheckResult{
 		ID:             entry.ID,
 		Group:          entry.NormalizedGroup(),
-		Upstream:       entry.Upstream,
 		CurrentVersion: curVer,
 		CurrentSHA256:  sha256Hex(currentArchive),
 	}
-	if entry.Upstream == "" {
+	if len(allUpstreams) == 0 {
+		if len(opts.Upstreams) > 0 {
+			return nil, fmt.Errorf("skill %q has no upstreams configured", id)
+		}
 		res.Status = UpstreamNoUpstream
 		return res, nil
 	}
-
-	fetched, err := FetchUpstream(ctx, entry.Upstream, entry.ID, opts)
+	selected, err := filterSkillUpstreams(allUpstreams, opts.Upstreams)
 	if err != nil {
-		if errors.Is(err, ErrUpstreamMissing) {
-			res.Status = UpstreamMissing
-			res.Error = err.Error()
+		return nil, fmt.Errorf("skill %q: %w", id, err)
+	}
+	if len(selected) == 1 {
+		res.Upstream = selected[0].Source
+	}
+
+	items := make([]UpstreamItemCheckResult, 0, len(selected))
+	var combinedDiffs []ArchiveDiff
+	for _, spec := range selected {
+		item := UpstreamItemCheckResult{
+			Name:          spec.Name,
+			Source:        spec.Source,
+			Mount:         spec.Mount,
+			LastSyncedSHA: spec.LastSyncedSHA256,
+		}
+		curSub, curExec, subErr := ExtractSubtree(currentArchive, spec.Mount)
+		if subErr != nil {
+			item.Status = UpstreamError
+			item.Error = subErr.Error()
+			items = append(items, item)
+			continue
+		}
+		curHash := SubtreeHash(curSub, curExec)
+		item.CurrentSHA256 = curHash
+
+		fetched, fetchErr := FetchUpstreamSpec(ctx, entry.ID, spec, opts.Fetch)
+		if fetchErr != nil {
+			if errors.Is(fetchErr, ErrUpstreamMissing) {
+				item.Status = UpstreamMissing
+			} else {
+				item.Status = UpstreamError
+			}
+			item.Error = fetchErr.Error()
+			items = append(items, item)
+			continue
+		}
+		item.UpstreamVersion = fetched.Version
+		item.UpstreamSHA256 = fetched.SubtreeSHA256
+		item.fetchedFiles = fetched.Files
+		item.fetchedExec = fetched.ExecModes
+
+		changed, diff := DiffFileMaps(curSub, fetched.Files, curExec, fetched.ExecModes, spec.Mount)
+		item.Diff = diff
+		if !changed {
+			item.Status = UpstreamUpToDate
+		} else if !spec.IsRoot() && spec.LastSyncedSHA256 != "" && curHash != "" && curHash != spec.LastSyncedSHA256 {
+			item.Status = UpstreamConflict
+			item.LocalModified = true
+			combinedDiffs = append(combinedDiffs, diff)
+		} else {
+			item.Status = UpstreamOutdated
+			combinedDiffs = append(combinedDiffs, diff)
+		}
+		items = append(items, item)
+	}
+
+	res.Upstreams = items
+	res.Diff = mergeArchiveDiffs(combinedDiffs...)
+	res.Status, res.Error = aggregateUpstreamStatus(items)
+
+	if len(items) == 1 {
+		res.UpstreamVersion = items[0].UpstreamVersion
+		res.UpstreamSHA256 = items[0].UpstreamSHA256
+	}
+	if res.HasActionableUpdates(true) {
+		rootVer := ""
+		if entry.IsRootUpstream() && len(items) == 1 {
+			rootVer = items[0].UpstreamVersion
+		}
+		nextVer, verErr := resolvePullVersion(*entry, rootVer, "")
+		if verErr != nil {
+			res.Status = UpstreamError
+			res.Error = verErr.Error()
 			return res, nil
 		}
-		res.Status = UpstreamError
-		res.Error = err.Error()
-		return res, nil
+		res.NextVersion = nextVer
 	}
-	res.UpstreamVersion = fetched.Version
-	res.UpstreamSHA256 = fetched.SHA256
-	res.checkedArchive = fetched.Archive
-
-	changed, diff, err := DiffArchives(currentArchive, fetched.Archive)
-	if err != nil {
-		res.Status = UpstreamError
-		res.Error = err.Error()
-		return res, nil
-	}
-	res.Diff = diff
-	if !changed {
-		res.Status = UpstreamUpToDate
-		return res, nil
-	}
-	nextVer, err := resolvePullVersion(*entry, fetched.Version, "")
-	if err != nil {
-		res.Status = UpstreamError
-		res.Error = err.Error()
-		return res, nil
-	}
-	res.NextVersion = nextVer
-	res.Status = UpstreamOutdated
 	return res, nil
 }
 
-// PullUpstream 从 skill 绑定的上游拉取最新归档并在有变更时写入 vault 新版本，
-// 完整保留原分组、描述、安装策略、extra_info 与 upstream，不覆盖历史快照。
+func preparedMatchesPullOptions(prepared *UpstreamCheckResult, id string, filter []string) bool {
+	if prepared == nil || prepared.ID != id || len(prepared.Upstreams) == 0 {
+		return false
+	}
+	if len(filter) > 0 {
+		want := make(map[string]bool, len(filter))
+		for _, f := range filter {
+			want[strings.TrimSpace(f)] = true
+		}
+		if len(prepared.Upstreams) != len(want) {
+			return false
+		}
+		for _, it := range prepared.Upstreams {
+			if !want[it.Name] {
+				return false
+			}
+		}
+	}
+	for _, it := range prepared.Upstreams {
+		if (it.Status == UpstreamOutdated || it.Status == UpstreamConflict) && len(it.fetchedFiles) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// PullUpstream 从 skill 绑定的全部或指定上游拉取最新内容，合并到单个新版本快照并写入 vault：
+//   - Reference 模式仅替换各自挂载子树，保留父根 SKILL.md、自有脚本与其他子树；
+//   - 挂载子树若在本地被手工修改（conflict），默认跳过并报告，显式 Force=true 才覆盖；
+//   - 缺失的本地上游单条跳过，不阻断同 skill 下其他可用上游；
+//   - 完整保留原分组、描述、安装策略、extra_info 与全部历史版本快照。
 func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions) (*UpstreamPullResult, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
 		return nil, err
@@ -488,28 +707,62 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 	}
 
 	check := opts.Prepared
-	if check == nil || check.ID != id || len(check.checkedArchive) == 0 {
-		check, err = m.CheckUpstream(ctx, id, opts.Fetch)
+	if !preparedMatchesPullOptions(check, id, opts.Upstreams) {
+		check, err = m.CheckUpstreamWithOptions(ctx, id, CheckOptions{
+			Fetch:     opts.Fetch,
+			Upstreams: opts.Upstreams,
+		})
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	switch check.Status {
-	case UpstreamNoUpstream:
-		return nil, fmt.Errorf("skill %q has no upstream configured (use 'senv skill edit %s --upstream <path|url>')", id, id)
-	case UpstreamMissing:
-		return nil, fmt.Errorf("skill %q upstream not found: %s", id, check.Error)
-	case UpstreamError:
-		return nil, fmt.Errorf("skill %q upstream error: %s", id, check.Error)
-	case UpstreamUpToDate:
+	if check.Status == UpstreamNoUpstream {
+		return nil, fmt.Errorf("skill %q has no upstreams configured (use 'senv skill upstream add %s <name> <source>')", id, id)
+	}
+
+	var (
+		actionable       []UpstreamItemCheckResult
+		skippedConflicts []string
+		skippedMissing   []string
+		errMsgs          []string
+	)
+	for _, it := range check.Upstreams {
+		switch it.Status {
+		case UpstreamOutdated:
+			actionable = append(actionable, it)
+		case UpstreamConflict:
+			if opts.Force {
+				actionable = append(actionable, it)
+			} else {
+				skippedConflicts = append(skippedConflicts, it.Name)
+			}
+		case UpstreamMissing:
+			skippedMissing = append(skippedMissing, it.Name)
+		case UpstreamError:
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", it.Name, it.Error))
+		}
+	}
+	if len(errMsgs) > 0 {
+		return nil, fmt.Errorf("skill %q upstream error: %s", id, strings.Join(errMsgs, "; "))
+	}
+	if len(actionable) == 0 {
+		if len(skippedConflicts) > 0 {
+			return nil, fmt.Errorf("skill %q has local modifications in mounted upstream(s) [%s]; inspect diff or re-run with --force to overwrite",
+				id, strings.Join(skippedConflicts, ", "))
+		}
+		if len(skippedMissing) > 0 && len(skippedMissing) == len(check.Upstreams) {
+			return nil, fmt.Errorf("skill %q upstream not found: %s", id, check.Error)
+		}
 		return &UpstreamPullResult{
-			ID:              check.ID,
-			Group:           check.Group,
-			Upstream:        check.Upstream,
-			Updated:         false,
-			PreviousVersion: check.CurrentVersion,
-			NewVersion:      check.CurrentVersion,
+			ID:               check.ID,
+			Group:            check.Group,
+			Upstream:         check.Upstream,
+			Updated:          false,
+			PreviousVersion:  check.CurrentVersion,
+			NewVersion:       check.CurrentVersion,
+			SkippedConflicts: skippedConflicts,
+			SkippedMissing:   skippedMissing,
 		}, nil
 	}
 
@@ -527,54 +780,144 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
 		}
-		if existing.Upstream == "" {
-			return fmt.Errorf("skill %q has no upstream configured", id)
+		updatedUpstreams := existing.EffectiveUpstreams()
+		if len(updatedUpstreams) == 0 {
+			return fmt.Errorf("skill %q has no upstreams configured", id)
 		}
 		curArchive, err := locked.storage.LoadSkillWithKey(existing.NormalizedGroup(), id, key)
 		if err != nil {
 			return fmt.Errorf("load current archive: %w", err)
 		}
-		changed, diff, err := DiffArchives(curArchive, check.checkedArchive)
+
+		idxByName := make(map[string]int, len(updatedUpstreams))
+		for i, u := range updatedUpstreams {
+			idxByName[u.Name] = i
+		}
+
+		mergedArchive := curArchive
+		var (
+			appliedNames []string
+			noteLabels   []string
+			rootUpVer    string
+			reConflicts  []string
+		)
+		for _, item := range actionable {
+			idx, exists := idxByName[item.Name]
+			if !exists {
+				continue
+			}
+			spec := updatedUpstreams[idx]
+			curSub, curExec, err := ExtractSubtree(mergedArchive, spec.Mount)
+			if err != nil {
+				return err
+			}
+			curHash := SubtreeHash(curSub, curExec)
+			if curHash == item.UpstreamSHA256 {
+				continue
+			}
+			if !opts.Force && !spec.IsRoot() && spec.LastSyncedSHA256 != "" && curHash != "" && curHash != spec.LastSyncedSHA256 {
+				reConflicts = append(reConflicts, spec.Name)
+				continue
+			}
+			mergedArchive, err = ReplaceSubtree(mergedArchive, spec.Mount, item.fetchedFiles, item.fetchedExec)
+			if err != nil {
+				return fmt.Errorf("merge upstream %q at %q: %w", spec.Name, spec.Mount, err)
+			}
+			updatedUpstreams[idx].LastSyncedSHA256 = item.UpstreamSHA256
+			updatedUpstreams[idx].LastSyncedVersion = item.UpstreamVersion
+			appliedNames = append(appliedNames, spec.Name)
+			if item.UpstreamVersion != "" {
+				noteLabels = append(noteLabels, spec.Name+"@"+item.UpstreamVersion)
+			} else {
+				noteLabels = append(noteLabels, spec.Name)
+			}
+			if spec.IsRoot() {
+				rootUpVer = item.UpstreamVersion
+			}
+		}
+
+		allConflicts := append(append([]string(nil), skippedConflicts...), reConflicts...)
+		if len(appliedNames) == 0 {
+			if len(allConflicts) > 0 {
+				return fmt.Errorf("skill %q has local modifications in mounted upstream(s) [%s]; inspect diff or re-run with --force to overwrite",
+					id, strings.Join(allConflicts, ", "))
+			}
+			pullRes = &UpstreamPullResult{
+				ID:               existing.ID,
+				Group:            existing.NormalizedGroup(),
+				Upstream:         check.Upstream,
+				Updated:          false,
+				PreviousVersion:  existing.CurrentVersion,
+				NewVersion:       existing.CurrentVersion,
+				SkippedConflicts: allConflicts,
+				SkippedMissing:   skippedMissing,
+				Entry:            &existing,
+			}
+			return nil
+		}
+
+		if _, err := Validate(mergedArchive, id); err != nil {
+			return fmt.Errorf("merged archive validation failed: %w", err)
+		}
+		changed, totalDiff, err := DiffArchives(curArchive, mergedArchive)
 		if err != nil {
 			return err
 		}
 		if !changed {
 			pullRes = &UpstreamPullResult{
-				ID:              existing.ID,
-				Group:           existing.NormalizedGroup(),
-				Upstream:        existing.Upstream,
-				Updated:         false,
-				PreviousVersion: existing.CurrentVersion,
-				NewVersion:      existing.CurrentVersion,
-				Entry:           &existing,
+				ID:               existing.ID,
+				Group:            existing.NormalizedGroup(),
+				Upstream:         check.Upstream,
+				Updated:          false,
+				PreviousVersion:  existing.CurrentVersion,
+				NewVersion:       existing.CurrentVersion,
+				SkippedConflicts: allConflicts,
+				SkippedMissing:   skippedMissing,
+				Entry:            &existing,
 			}
 			return nil
 		}
-		targetVer, err := resolvePullVersion(existing, check.UpstreamVersion, opts.Version)
+
+		targetVer, err := resolvePullVersion(existing, rootUpVer, opts.Version)
 		if err != nil {
 			return err
 		}
-		if note == "" {
-			note = "pulled from upstream"
+		finalNote := note
+		if finalNote == "" {
+			if existing.IsRootUpstream() {
+				finalNote = "pulled from upstream"
+			} else {
+				finalNote = "pulled upstreams: " + strings.Join(noteLabels, ", ")
+			}
 		}
+
 		entry, err := locked.addLocked(AddOptions{
-			ID:      id,
-			Version: targetVer,
-			Note:    note,
-			Force:   true,
-		}, check.checkedArchive, check.UpstreamVersion)
+			ID:           id,
+			Version:      targetVer,
+			Note:         finalNote,
+			Force:        true,
+			Upstreams:    updatedUpstreams,
+			UpstreamsSet: true,
+		}, mergedArchive, rootUpVer)
 		if err != nil {
 			return err
+		}
+		singleSrc := ""
+		if len(entry.Upstreams) == 1 {
+			singleSrc = entry.Upstreams[0].Source
 		}
 		pullRes = &UpstreamPullResult{
-			ID:              entry.ID,
-			Group:           entry.NormalizedGroup(),
-			Upstream:        entry.Upstream,
-			Updated:         true,
-			PreviousVersion: existing.CurrentVersion,
-			NewVersion:      entry.CurrentVersion,
-			Diff:            diff,
-			Entry:           entry,
+			ID:               entry.ID,
+			Group:            entry.NormalizedGroup(),
+			Upstream:         singleSrc,
+			Updated:          true,
+			PreviousVersion:  existing.CurrentVersion,
+			NewVersion:       entry.CurrentVersion,
+			Diff:             totalDiff,
+			UpdatedUpstreams: appliedNames,
+			SkippedConflicts: allConflicts,
+			SkippedMissing:   skippedMissing,
+			Entry:            entry,
 		}
 		return nil
 	})

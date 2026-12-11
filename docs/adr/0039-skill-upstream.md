@@ -34,4 +34,4 @@
 
 ## Status
 
-accepted（2026-12-11）
+accepted（2026-12-11；已由 [ADR-0041](0041-skill-multi-upstream.md) 扩展为统一 `(name, source, mount)` 多上游模型）

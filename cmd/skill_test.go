@@ -37,19 +37,21 @@ func resetSkillFlags(t *testing.T) {
 		skillAddDefault, skillAddNoDefault = false, false
 		skillAddScope, skillAddInstallPath, skillAddTargets = "", "", nil
 		skillAddExtra, skillAddExtraFile = "", ""
-		skillAddUpstream = ""
+		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount = "", "", ""
 		skillAddVersion, skillAddNote = "", ""
 		skillEditGroup, skillEditDescription, skillEditDefault = "", "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
-		skillEditUpstream = ""
+		skillEditUpstream, skillEditUpstreamMount = "", ""
 		skillListGroup, skillListDefaultOnly, skillListScope, skillListJSON = "", false, "", false
 		skillVersionListJSON = false
 		skillGrpDescription, skillGrpDefault, skillGrpEditDefault = "", false, ""
 		skillGrpScope, skillGrpInstallPath, skillGrpTargets = "", "", nil
 		skillUpstreamFetchOpts = skill.FetchOptions{}
-		skillCheckUpGroup, skillCheckUpAll, skillCheckUpJSON, skillCheckUpExitCode = "", false, false, false
-		skillPullGroup, skillPullAll, skillPullDryRun, skillPullYes = "", false, false, false
+		skillUpListJSON, skillUpAddMount, skillUpAddPull, skillUpAddForce = false, "", false, false
+		skillUpEditSource, skillUpEditMount = "", ""
+		skillCheckUpGroup, skillCheckUpAll, skillCheckUpNames, skillCheckUpJSON, skillCheckUpExitCode = "", false, nil, false, false
+		skillPullGroup, skillPullAll, skillPullNames, skillPullForce, skillPullDryRun, skillPullYes = "", false, nil, false, false, false
 		skillPullVersion, skillPullNote = "", ""
 	}
 	reset()
@@ -61,7 +63,7 @@ func TestSkillCommandSurface(t *testing.T) {
 	for _, c := range skillCmd.Commands() {
 		names[c.Name()] = true
 	}
-	for _, want := range []string{"add", "edit", "list", "show", "remove", "group", "version", "apply", "unapply", "check-upstream", "pull"} {
+	for _, want := range []string{"add", "edit", "list", "show", "remove", "group", "version", "apply", "unapply", "upstream", "check-upstream", "pull"} {
 		if !names[want] {
 			t.Errorf("skill %s is missing", want)
 		}

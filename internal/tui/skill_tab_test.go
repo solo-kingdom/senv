@@ -369,7 +369,7 @@ func TestSkillTabUpstreamEditCheckAndPull(t *testing.T) {
 	}
 	tab = loadSkillTab(t, tab)
 
-	// 1. 按 e 打开编辑表单并提交绑定 upstream
+	// 1. 按 e 打开编辑表单并提交绑定单根 upstream (mount=".")
 	tab = skillKey(t, tab, "e")
 	if tab.form == nil {
 		t.Fatal("expected edit form on 'e'")
@@ -379,18 +379,19 @@ func TestSkillTabUpstreamEditCheckAndPull(t *testing.T) {
 			"group":       "default",
 			"description": "updated desc",
 			"upstream":    upDir,
+			"mount":       ".",
 		}})
 		return c
 	}()).(*skillTab)
 	tab = loadSkillTab(t, tab)
-	if len(tab.entries) != 1 || tab.entries[0].Upstream != filepath.ToSlash(filepath.Clean(upDir)) {
+	if len(tab.entries) != 1 || len(tab.entries[0].Upstreams) != 1 || tab.entries[0].Upstreams[0].Source != filepath.ToSlash(filepath.Clean(upDir)) {
 		t.Fatalf("expected bound upstream, got %+v", tab.entries)
 	}
 
-	// 详情页展示 upstream
+	// 详情页展示 upstreams
 	tab = skillKey(t, tab, "enter")
-	if tab.detail == nil || !strings.Contains(tab.View(), "upstream:") {
-		t.Fatalf("detail view missing upstream:\n%s", tab.View())
+	if tab.detail == nil || !strings.Contains(tab.View(), "upstreams (1):") {
+		t.Fatalf("detail view missing upstreams:\n%s", tab.View())
 	}
 	tab = flushTab(tab, func() tea.Cmd {
 		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -445,7 +446,105 @@ func TestSkillTabUpstreamEditCheckAndPull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry.CurrentVersion != "v2" || entry.ExtraInfo != "private extra" || entry.Upstream == "" {
+	if entry.CurrentVersion != "v2" || entry.ExtraInfo != "private extra" || len(entry.Upstreams) != 1 {
 		t.Fatalf("unexpected entry after TUI pull: %+v", entry)
+	}
+}
+
+func TestSkillTabMultiUpstreamsModalAndForceConflict(t *testing.T) {
+	tab, _ := newSkillTestTab(t)
+	pubDir := writeSkillDir(t, "publish")
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "publish", SourceDir: pubDir}); err != nil {
+		t.Fatal(err)
+	}
+	blogDir := writeSkillDir(t, "solo-blog")
+	transitDir := writeSkillDir(t, "transit")
+	tab = loadSkillTab(t, tab)
+
+	// 1. 按 m 打开 upstreams 管理弹层并按 a 添加两条 reference 上游
+	tab = skillKey(t, tab, "m")
+	if tab.mode != skillModeUpstreams {
+		t.Fatalf("expected skillModeUpstreams on 'm', got %v", tab.mode)
+	}
+	tab = skillKey(t, tab, "a")
+	if tab.form == nil {
+		t.Fatal("expected add upstream form")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"name":   "solo-blog",
+			"source": blogDir,
+			"mount":  "",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	tab = skillKey(t, tab, "m")
+	tab = skillKey(t, tab, "a")
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"name":   "transit",
+			"source": transitDir,
+			"mount":  "references/transit",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	if !strings.Contains(tab.View(), "[up×2]") {
+		t.Fatalf("expected [up×2] badge in view:\n%s", tab.View())
+	}
+
+	// 2. 按 p 合并拉取两个上游到 v2
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+		return c
+	}()).(*skillTab)
+	if tab.mode != skillModePullPlan {
+		t.Fatalf("expected pull plan, got mode=%v", tab.mode)
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	// 3. 本地修改 references/transit/SKILL.md + 上游更新 → pull 计划显示 conflict，按 F 强制覆盖
+	if err := os.MkdirAll(filepath.Join(pubDir, "references", "transit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubDir, "references", "transit", "SKILL.md"), []byte("# local mod\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "publish", SourceDir: pubDir, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(transitDir, "SKILL.md"), []byte("---\nname: transit\n---\n# upstream v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tab = loadSkillTab(t, tab)
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+		return c
+	}()).(*skillTab)
+	if tab.mode != skillModePullPlan || !strings.Contains(tab.View(), "conflict (local-modified)") {
+		t.Fatalf("expected conflict in pull plan:\n%s", tab.View())
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("F")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	// 4. 在 m 弹层按 d 解绑第一条上游
+	tab = skillKey(t, tab, "m")
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	entry, err := tab.mgr.Skill.Get("publish")
+	if err != nil || len(entry.Upstreams) != 1 {
+		t.Fatalf("expected 1 upstream left after unbind, got %+v err=%v", entry, err)
 	}
 }

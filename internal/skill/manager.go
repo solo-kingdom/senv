@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wii/senv/internal/storage"
@@ -62,9 +63,13 @@ type AddOptions struct {
 	InstallPath    string
 	Targets        []string
 	ExtraInfo      string
-	ExtraInfoSet   bool   // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
-	Upstream       string // 上游源：本地路径（~/... 或绝对路径，目录或单文件）或 http(s) URL
-	UpstreamSet    bool   // Force 替换时：false 且 Upstream=="" 则保留原上游源；true 则按 Upstream 覆盖（可清空）
+	ExtraInfoSet   bool                    // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
+	Upstream       string                  // 单上游快捷入口：本地路径（~/... 或绝对路径）或 http(s) URL
+	UpstreamName   string                  // 配合 Upstream 使用的上游名称（缺省为 ID）
+	UpstreamMount  string                  // 配合 Upstream 使用的挂载路径（缺省为 references/<name>；"." 为单根模式）
+	UpstreamSet    bool                    // Force 替换时：true 则按本次传入覆盖上游配置
+	Upstreams      []storage.SkillUpstream // 多上游显式列表（优先级高于 Upstream 单字段）
+	UpstreamsSet   bool                    // Force 替换时：false 且 Upstreams 为空则保留原上游列表
 	Fetch          FetchOptions
 	Version        string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
 	Note           string // 本次版本发布说明
@@ -88,7 +93,8 @@ type EditOptions struct {
 	ExtraInfoSet      bool
 	ExtraInfo         string // ExtraInfoSet=true 且为空串表示清空扩展信息
 	UpstreamSet       bool
-	Upstream          string // UpstreamSet=true 且为空串表示清空上游源
+	Upstream          string // UpstreamSet=true 且为空串表示清空全部上游；单上游时快捷修改 source
+	UpstreamMount     string // 配合单上游首次绑定时指定 mount（缺省为 references/<id>）
 }
 
 // GroupOptions 是 AddGroup 的参数。
@@ -175,14 +181,40 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 	}
 	opts.ExtraInfo = extraInfo
 
-	upstream, err := ValidateUpstreamAccess(opts.Upstream)
+	resolvedUpstreams := opts.Upstreams
+	if len(resolvedUpstreams) == 0 && !opts.UpstreamsSet && strings.TrimSpace(opts.Upstream) != "" {
+		upName := strings.TrimSpace(opts.UpstreamName)
+		if upName == "" {
+			upName = opts.ID
+		}
+		upMount := strings.TrimSpace(opts.UpstreamMount)
+		if upMount == "" {
+			upMount = storage.DefaultSkillUpstreamMount(upName)
+		}
+		resolvedUpstreams = []storage.SkillUpstream{{
+			Name:   upName,
+			Source: opts.Upstream,
+			Mount:  upMount,
+		}}
+		opts.UpstreamsSet = true
+	} else if len(resolvedUpstreams) > 0 {
+		opts.UpstreamsSet = true
+	} else if opts.UpstreamSet {
+		opts.UpstreamsSet = true
+	}
+	for i := range resolvedUpstreams {
+		normSrc, err := ValidateUpstreamAccess(resolvedUpstreams[i].Source)
+		if err != nil {
+			return nil, err
+		}
+		resolvedUpstreams[i].Source = normSrc
+	}
+	resolvedUpstreams, err = storage.ValidateSkillUpstreams(resolvedUpstreams)
 	if err != nil {
 		return nil, err
 	}
-	opts.Upstream = upstream
-	if upstream != "" {
-		opts.UpstreamSet = true
-	}
+	opts.Upstreams = resolvedUpstreams
+	opts.Upstream = ""
 
 	note, err := storage.ValidateSkillVersionNote(opts.Note)
 	if err != nil {
@@ -231,13 +263,38 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 			}
 			fmVer = normVer
 		}
-	case opts.Upstream != "":
-		fetched, err := FetchUpstream(context.Background(), opts.Upstream, opts.ID, opts.Fetch)
-		if err != nil {
-			return nil, err
+	case len(opts.Upstreams) > 0:
+		if len(opts.Upstreams) == 1 && opts.Upstreams[0].IsRoot() {
+			fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[0], opts.Fetch)
+			if err != nil {
+				return nil, err
+			}
+			archive = fetched.Archive
+			fmVer = fetched.Version
+			opts.Upstreams[0].LastSyncedSHA256 = fetched.SubtreeSHA256
+			opts.Upstreams[0].LastSyncedVersion = fetched.Version
+		} else {
+			stub := BuildStubRootSkillMD(opts.ID, opts.Description, opts.Upstreams)
+			archive, err = PackSingleSkillMD(stub)
+			if err != nil {
+				return nil, err
+			}
+			for i := range opts.Upstreams {
+				fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[i], opts.Fetch)
+				if err != nil {
+					return nil, err
+				}
+				archive, err = ReplaceSubtree(archive, opts.Upstreams[i].Mount, fetched.Files, fetched.ExecModes)
+				if err != nil {
+					return nil, err
+				}
+				opts.Upstreams[i].LastSyncedSHA256 = fetched.SubtreeSHA256
+				opts.Upstreams[i].LastSyncedVersion = fetched.Version
+			}
+			if _, err := Validate(archive, opts.ID); err != nil {
+				return nil, err
+			}
 		}
-		archive = fetched.Archive
-		fmVer = fetched.Version
 	default:
 		return nil, fmt.Errorf("either --source or --upstream is required")
 	}
@@ -343,7 +400,7 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 	installPath := opts.InstallPath
 	targets := opts.Targets
 	extraInfo := opts.ExtraInfo
-	upstream := opts.Upstream
+	upstreams := opts.Upstreams
 
 	if exists {
 		if !opts.DescriptionSet && opts.Description == "" {
@@ -364,8 +421,8 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		if !opts.ExtraInfoSet && opts.ExtraInfo == "" {
 			extraInfo = existing.ExtraInfo
 		}
-		if !opts.UpstreamSet && opts.Upstream == "" {
-			upstream = existing.Upstream
+		if !opts.UpstreamsSet && len(opts.Upstreams) == 0 {
+			upstreams = existing.EffectiveUpstreams()
 		}
 	}
 	if installScope == storage.SkillScopeGlobal && installPath != "" {
@@ -464,7 +521,7 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		InstallPath:    installPath,
 		Targets:        targets,
 		ExtraInfo:      extraInfo,
-		Upstream:       upstream,
+		Upstreams:      upstreams,
 		CurrentVersion: targetVer,
 		Versions:       versions,
 		EncryptedFile:  storage.SkillEncryptedFile(group, opts.ID),
@@ -550,12 +607,20 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		newExtra = ex
 	}
 	var newUpstream string
+	var newUpstreamMount string
 	if opts.UpstreamSet {
 		up, err := ValidateUpstreamAccess(opts.Upstream)
 		if err != nil {
 			return nil, err
 		}
 		newUpstream = up
+		if strings.TrimSpace(opts.UpstreamMount) != "" {
+			m, err := storage.ValidateSkillUpstreamMount(opts.UpstreamMount)
+			if err != nil {
+				return nil, err
+			}
+			newUpstreamMount = m
+		}
 	}
 
 	var result *storage.SkillEntry
@@ -602,7 +667,35 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 			updated.ExtraInfo = newExtra
 		}
 		if opts.UpstreamSet {
-			updated.Upstream = newUpstream
+			updated.Upstream = ""
+			if newUpstream == "" {
+				updated.Upstreams = nil
+			} else {
+				curUps := existing.EffectiveUpstreams()
+				switch len(curUps) {
+				case 0:
+					mnt := newUpstreamMount
+					if mnt == "" {
+						mnt = storage.DefaultSkillUpstreamMount(opts.ID)
+					}
+					updated.Upstreams = []storage.SkillUpstream{{
+						Name:   opts.ID,
+						Source: newUpstream,
+						Mount:  mnt,
+					}}
+				case 1:
+					u := curUps[0]
+					u.Source = newUpstream
+					if newUpstreamMount != "" && newUpstreamMount != u.Mount {
+						u.Mount = newUpstreamMount
+						u.LastSyncedSHA256 = ""
+						u.LastSyncedVersion = ""
+					}
+					updated.Upstreams = []storage.SkillUpstream{u}
+				default:
+					return fmt.Errorf("skill %q has %d upstreams; use 'senv skill upstream' to add/edit/remove them (or pass --upstream clear to remove all)", opts.ID, len(curUps))
+				}
+			}
 		}
 		if updated.InstallScope == storage.SkillScopeGlobal && updated.InstallPath != "" {
 			return fmt.Errorf("install_path cannot be set when install_scope is global")
@@ -643,6 +736,207 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 					return err
 				}
 			}
+		}
+		result = &updated
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListUpstreams 返回指定 skill 已绑定的规范上游列表。
+func (m *Manager) ListUpstreams(id string) ([]storage.SkillUpstream, error) {
+	entry, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	return entry.EffectiveUpstreams(), nil
+}
+
+// AddUpstream 为指定 skill 新增一条 (name, source, mount) 上游绑定（不动归档正文）。
+func (m *Manager) AddUpstream(id string, spec storage.SkillUpstream) (*storage.SkillEntry, error) {
+	if err := storage.ValidateSkillID(id); err != nil {
+		return nil, err
+	}
+	normSpec, err := storage.NormalizeSkillUpstream(spec)
+	if err != nil {
+		return nil, err
+	}
+	normSrc, err := ValidateUpstreamAccess(normSpec.Source)
+	if err != nil {
+		return nil, err
+	}
+	normSpec.Source = normSrc
+
+	var result *storage.SkillEntry
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		existing, ok := index.Skills[id]
+		if !ok {
+			return fmt.Errorf("skill %q not found", id)
+		}
+		next := append(existing.EffectiveUpstreams(), normSpec)
+		validated, err := storage.ValidateSkillUpstreams(next)
+		if err != nil {
+			return err
+		}
+		updated := existing
+		updated.Upstream = ""
+		updated.Upstreams = validated
+		updated.UpdatedAt = time.Now()
+		index.Skills[id] = updated
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		result = &updated
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// EditUpstream 修改指定 skill 中名为 name 的上游的 source 和/或 mount；
+// 若 mount 变更，自动清除该上游的 LastSyncedSHA256 与 LastSyncedVersion 以便按新子树对账。
+func (m *Manager) EditUpstream(id, name string, source *string, mount *string) (*storage.SkillEntry, error) {
+	if err := storage.ValidateSkillID(id); err != nil {
+		return nil, err
+	}
+	normName, err := storage.ValidateSkillUpstreamName(name)
+	if err != nil {
+		return nil, err
+	}
+	if source == nil && mount == nil {
+		return nil, fmt.Errorf("at least one of --source or --mount is required")
+	}
+	var newSrc string
+	if source != nil {
+		s, err := ValidateUpstreamAccess(*source)
+		if err != nil {
+			return nil, err
+		}
+		if s == "" {
+			return nil, fmt.Errorf("upstream source cannot be empty (use 'senv skill upstream remove' to unbind)")
+		}
+		newSrc = s
+	}
+	var newMount string
+	if mount != nil {
+		mt, err := storage.ValidateSkillUpstreamMount(*mount)
+		if err != nil {
+			return nil, err
+		}
+		newMount = mt
+	}
+
+	var result *storage.SkillEntry
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		existing, ok := index.Skills[id]
+		if !ok {
+			return fmt.Errorf("skill %q not found", id)
+		}
+		ups := existing.EffectiveUpstreams()
+		found := -1
+		for i, u := range ups {
+			if u.Name == normName {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			return fmt.Errorf("upstream %q not found on skill %q", normName, id)
+		}
+		if source != nil {
+			ups[found].Source = newSrc
+		}
+		if mount != nil && ups[found].Mount != newMount {
+			ups[found].Mount = newMount
+			ups[found].LastSyncedSHA256 = ""
+			ups[found].LastSyncedVersion = ""
+		}
+		validated, err := storage.ValidateSkillUpstreams(ups)
+		if err != nil {
+			return err
+		}
+		updated := existing
+		updated.Upstream = ""
+		updated.Upstreams = validated
+		updated.UpdatedAt = time.Now()
+		index.Skills[id] = updated
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		result = &updated
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// RemoveUpstream 解绑指定 skill 中名为 name 的上游（不动归档中已有文件）。
+func (m *Manager) RemoveUpstream(id, name string) (*storage.SkillEntry, error) {
+	if err := storage.ValidateSkillID(id); err != nil {
+		return nil, err
+	}
+	normName, err := storage.ValidateSkillUpstreamName(name)
+	if err != nil {
+		return nil, err
+	}
+
+	var result *storage.SkillEntry
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		existing, ok := index.Skills[id]
+		if !ok {
+			return fmt.Errorf("skill %q not found", id)
+		}
+		ups := existing.EffectiveUpstreams()
+		var kept []storage.SkillUpstream
+		removed := false
+		for _, u := range ups {
+			if u.Name == normName {
+				removed = true
+				continue
+			}
+			kept = append(kept, u)
+		}
+		if !removed {
+			return fmt.Errorf("upstream %q not found on skill %q", normName, id)
+		}
+		updated := existing
+		updated.Upstream = ""
+		updated.Upstreams = kept
+		updated.UpdatedAt = time.Now()
+		index.Skills[id] = updated
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
 		}
 		result = &updated
 		return nil

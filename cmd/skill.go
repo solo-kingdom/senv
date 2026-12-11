@@ -30,30 +30,33 @@ for routine machine setup.`,
 }
 
 var (
-	skillSource         string
-	skillGroup          string
-	skillDescription    string
-	skillForce          bool
-	skillAddDefault     bool
-	skillAddNoDefault   bool
-	skillAddScope       string
-	skillAddInstallPath string
-	skillAddTargets     []string
-	skillAddExtra       string
-	skillAddExtraFile   string
-	skillAddUpstream    string
-	skillAddVersion     string
-	skillAddNote        string
+	skillSource           string
+	skillGroup            string
+	skillDescription      string
+	skillForce            bool
+	skillAddDefault       bool
+	skillAddNoDefault     bool
+	skillAddScope         string
+	skillAddInstallPath   string
+	skillAddTargets       []string
+	skillAddExtra         string
+	skillAddExtraFile     string
+	skillAddUpstream      string
+	skillAddUpstreamName  string
+	skillAddUpstreamMount string
+	skillAddVersion       string
+	skillAddNote          string
 
-	skillEditGroup       string
-	skillEditDescription string
-	skillEditDefault     string
-	skillEditScope       string
-	skillEditInstallPath string
-	skillEditTargets     []string
-	skillEditExtra       string
-	skillEditExtraFile   string
-	skillEditUpstream    string
+	skillEditGroup         string
+	skillEditDescription   string
+	skillEditDefault       string
+	skillEditScope         string
+	skillEditInstallPath   string
+	skillEditTargets       []string
+	skillEditExtra         string
+	skillEditExtraFile     string
+	skillEditUpstream      string
+	skillEditUpstreamMount string
 
 	skillListGroup       string
 	skillListDefaultOnly bool
@@ -155,9 +158,12 @@ file at the root is skipped.
 Provide --upstream alone to fetch and bind an upstream source (local ~/... or
 absolute directory/file path, or http(s)://.../skill.md) in one step, or pass both
 --source and --upstream to pack locally while recording the upstream binding.
+By default an upstream is mounted as a reference skill under references/<name>;
+pass --mount . for a single root-replacing upstream (mutually exclusive with
+multiple upstreams). Use 'senv skill upstream add' to bind multiple upstreams.
 
 Use --force to replace an existing skill's archive; omitted metadata flags
-(group, description, install policy, extra_info, upstream) are preserved.`,
+(group, description, install policy, extra_info, upstreams) are preserved.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id := args[0]
@@ -206,6 +212,8 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			ExtraInfo:      extraVal,
 			ExtraInfoSet:   extraSet,
 			Upstream:       skillAddUpstream,
+			UpstreamName:   skillAddUpstreamName,
+			UpstreamMount:  skillAddUpstreamMount,
 			UpstreamSet:    upstreamSet,
 			Fetch:          skillUpstreamFetchOpts,
 			Version:        skillAddVersion,
@@ -298,7 +306,12 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 			if !isInheritToken(skillEditUpstream) {
 				opts.Upstream = skillEditUpstream
 			}
+			if cmd.Flags().Changed("mount") {
+				opts.UpstreamMount = skillEditUpstreamMount
+			}
 			changed++
+		} else if cmd.Flags().Changed("mount") {
+			return fmt.Errorf("--mount on 'skill edit' requires --upstream (or use 'senv skill upstream edit <id> <name> --mount <path>')")
 		}
 		if changed == 0 {
 			return fmt.Errorf("specify at least one field to edit (--group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream)")
@@ -426,8 +439,15 @@ var skillListCmd = &cobra.Command{
 				if it.Entry.Description != "" {
 					fmt.Printf("      Description: %s\n", it.Entry.Description)
 				}
-				if it.Entry.Upstream != "" {
-					fmt.Printf("      Upstream: %s\n", it.Entry.Upstream)
+				if ups := it.Entry.EffectiveUpstreams(); len(ups) == 1 {
+					u := ups[0]
+					fmt.Printf("      Upstream: %s [%s] <- %s\n", u.Name, u.Mount, u.Source)
+				} else if len(ups) > 1 {
+					names := make([]string, 0, len(ups))
+					for _, u := range ups {
+						names = append(names, u.Name)
+					}
+					fmt.Printf("      Upstreams (%d): %s\n", len(ups), strings.Join(names, ", "))
 				}
 				fmt.Printf("      Updated: %s\n", it.Entry.UpdatedAt)
 			}
@@ -474,8 +494,15 @@ var skillShowCmd = &cobra.Command{
 			}
 		}
 		fmt.Printf("Description: %s\n", e.Description)
-		if e.Upstream != "" {
-			fmt.Printf("Upstream: %s\n", e.Upstream)
+		if ups := e.EffectiveUpstreams(); len(ups) > 0 {
+			fmt.Printf("Upstreams (%d):\n", len(ups))
+			for _, u := range ups {
+				line := fmt.Sprintf("  - %s [%s] <- %s", u.Name, u.Mount, u.Source)
+				if u.LastSyncedVersion != "" {
+					line += " (synced: " + u.LastSyncedVersion + ")"
+				}
+				fmt.Println(line)
+			}
 		}
 		fmt.Printf("Default Install: %t%s\n", p.DefaultInstall, inheritSuffix(p.DefaultInstallInherited))
 		fmt.Printf("Install Scope: %s%s\n", p.InstallScope, inheritSuffix(p.InstallScopeInherited))
@@ -931,6 +958,8 @@ func init() {
 	skillAddCmd.Flags().StringVar(&skillAddExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (do not put secrets)")
 	skillAddCmd.Flags().StringVar(&skillAddExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /... dir/file, or http(s)://.../skill.md)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstreamName, "upstream-name", "", "name for the upstream binding (default: skill id)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstreamMount, "mount", "", "mount path for --upstream (default: references/<name>; use '.' for root mirror)")
 	skillAddCmd.Flags().StringVar(&skillAddVersion, "version", "", "explicit version label (overrides SKILL.md frontmatter)")
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
@@ -944,7 +973,8 @@ func init() {
 	skillEditCmd.Flags().StringArrayVar(&skillEditTargets, "target", nil, "agents, claude, all, or inherit")
 	skillEditCmd.Flags().StringVar(&skillEditExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (empty/clear to remove)")
 	skillEditCmd.Flags().StringVar(&skillEditExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
-	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "upstream source (~/... or /... path, http(s) URL, or empty/clear to unbind)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, http(s) URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstreamMount, "mount", "", "mount path when binding a single upstream via --upstream (default: references/<id>; '.' for root)")
 
 	skillListCmd.Flags().StringVar(&skillListGroup, "group", "", "filter by group")
 	skillListCmd.Flags().BoolVar(&skillListDefaultOnly, "default", false, "only list skills with effective default_install=true")

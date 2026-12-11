@@ -9,6 +9,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -634,4 +637,284 @@ func ExtractToDir(archive []byte, destDir string) (*Archive, error) {
 		}
 	}
 	return info, nil
+}
+
+// ReadArchiveFilesWithModes 校验归档并返回清单、普通文件字节映射及可执行位映射。
+func ReadArchiveFilesWithModes(archive []byte) (*Archive, map[string][]byte, map[string]bool, error) {
+	info, files, err := ReadArchiveFiles(archive)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	execModes := make(map[string]bool, len(files))
+	for _, e := range info.Entries {
+		if !e.Dir {
+			execModes[e.Path] = e.Mode&0o111 != 0
+		}
+	}
+	return info, files, execModes, nil
+}
+
+// PackFiles 把内存中的 path->bytes 文件集合（含可选可执行位）打包为确定性 ustar tar.gz。
+// 自动按字典序生成必需的父目录头，跳过根下的 .senv-owned 标记文件，并经 Inspect 校验。
+func PackFiles(files map[string][]byte, execModes map[string]bool) ([]byte, error) {
+	if len(files) == 0 {
+		return nil, fmt.Errorf("cannot pack empty skill archive")
+	}
+	dirSet := make(map[string]bool)
+	fileSet := make(map[string]bool, len(files))
+	for rawPath := range files {
+		if rawPath == OwnedMarker {
+			continue
+		}
+		if err := validateEntryPath(rawPath); err != nil {
+			return nil, err
+		}
+		fileSet[rawPath] = true
+		segs := strings.Split(rawPath, "/")
+		for i := 1; i < len(segs); i++ {
+			dirSet[strings.Join(segs[:i], "/")] = true
+		}
+	}
+	for d := range dirSet {
+		if fileSet[d] {
+			return nil, fmt.Errorf("archive path %q is both a file and a directory", d)
+		}
+	}
+
+	type item struct {
+		path  string
+		isDir bool
+	}
+	items := make([]item, 0, len(fileSet)+len(dirSet))
+	for d := range dirSet {
+		items = append(items, item{path: d, isDir: true})
+	}
+	for f := range fileSet {
+		items = append(items, item{path: f, isDir: false})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].path < items[j].path })
+
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	var fileBytes int64
+	for _, it := range items {
+		if it.isDir {
+			if err := writeHeader(tw, &tar.Header{
+				Typeflag: tar.TypeDir,
+				Name:     it.path + "/",
+				Mode:     0o755,
+				ModTime:  time.Unix(0, 0),
+				Format:   tar.FormatUSTAR,
+			}, it.path); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		data := files[it.path]
+		fileBytes += int64(len(data))
+		if fileBytes > MaxUncompressedArchiveBytes {
+			return nil, errUncompressedTooLarge(fileBytes)
+		}
+		mode := int64(0o644)
+		if execModes != nil && execModes[it.path] {
+			mode = 0o755
+		}
+		if err := writeHeader(tw, &tar.Header{
+			Typeflag: tar.TypeReg,
+			Name:     it.path,
+			Mode:     mode,
+			Size:     int64(len(data)),
+			ModTime:  time.Unix(0, 0),
+			Format:   tar.FormatUSTAR,
+		}, it.path); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, fmt.Errorf("archive %q: %w", it.path, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if tarBuf.Len() > MaxUncompressedArchiveBytes {
+		return nil, errUncompressedTooLarge(int64(tarBuf.Len()))
+	}
+
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, fmt.Errorf("create gzip writer: %w", err)
+	}
+	gw.ModTime = time.Time{}
+	gw.OS = 255
+	if _, err := gw.Write(tarBuf.Bytes()); err != nil {
+		return nil, fmt.Errorf("compress skill archive: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize compressed skill archive: %w", err)
+	}
+	if gzBuf.Len() > MaxArchiveBytes {
+		return nil, errTooLarge(int64(gzBuf.Len()))
+	}
+	if _, err := Inspect(gzBuf.Bytes()); err != nil {
+		return nil, err
+	}
+	return gzBuf.Bytes(), nil
+}
+
+// ExtractSubtree 从归档中提取 mount 挂载路径对应的文件集合与可执行位：
+//   - mount == "." 返回全量归档；
+//   - mount == "<rel/dir>" 返回以 "<rel/dir>/" 为前缀且已剥离该前缀的子树（不存在时返回空 map）。
+func ExtractSubtree(archive []byte, mount string) (map[string][]byte, map[string]bool, error) {
+	normMount, err := storage.ValidateSkillUpstreamMount(mount)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, allFiles, allExec, err := ReadArchiveFilesWithModes(archive)
+	if err != nil {
+		return nil, nil, err
+	}
+	if normMount == storage.SkillUpstreamRootMount {
+		return allFiles, allExec, nil
+	}
+	prefix := normMount + "/"
+	subFiles := make(map[string][]byte)
+	subExec := make(map[string]bool)
+	for p, data := range allFiles {
+		if strings.HasPrefix(p, prefix) {
+			rel := strings.TrimPrefix(p, prefix)
+			subFiles[rel] = data
+			subExec[rel] = allExec[p]
+		}
+	}
+	return subFiles, subExec, nil
+}
+
+// SubtreeHash 计算文件集合与可执行位的确定性内容 SHA-256（空集合返回空串），
+// 与 tar/gzip 压缩头无关，适合用于子树漂移与本地修改检测。
+func SubtreeHash(files map[string][]byte, execModes map[string]bool) string {
+	if len(files) == 0 {
+		return ""
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, p := range paths {
+		mode := "644"
+		if execModes != nil && execModes[p] {
+			mode = "755"
+		}
+		data := files[p]
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(mode))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(strconv.Itoa(len(data))))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ReplaceSubtree 在 baseArchive 中用 subFiles/subExec 替换 mount 对应子树并重打为确定性 tar.gz：
+//   - mount == "." 时直接按 subFiles 重打整包；
+//   - mount == "<rel/dir>" 时保留所有子树外文件，仅替换 "<rel/dir>/" 下的条目。
+func ReplaceSubtree(baseArchive []byte, mount string, subFiles map[string][]byte, subExec map[string]bool) ([]byte, error) {
+	normMount, err := storage.ValidateSkillUpstreamMount(mount)
+	if err != nil {
+		return nil, err
+	}
+	if normMount == storage.SkillUpstreamRootMount {
+		return PackFiles(subFiles, subExec)
+	}
+	_, curFiles, curExec, err := ReadArchiveFilesWithModes(baseArchive)
+	if err != nil {
+		return nil, fmt.Errorf("read base archive: %w", err)
+	}
+	prefix := normMount + "/"
+	mergedFiles := make(map[string][]byte, len(curFiles)+len(subFiles))
+	mergedExec := make(map[string]bool, len(curFiles)+len(subFiles))
+	for p, data := range curFiles {
+		if p == normMount || strings.HasPrefix(p, prefix) {
+			continue
+		}
+		mergedFiles[p] = data
+		mergedExec[p] = curExec[p]
+	}
+	for rel, data := range subFiles {
+		if rel == OwnedMarker {
+			continue
+		}
+		fullPath := prefix + rel
+		if err := validateEntryPath(fullPath); err != nil {
+			return nil, err
+		}
+		mergedFiles[fullPath] = data
+		if subExec != nil && subExec[rel] {
+			mergedExec[fullPath] = true
+		}
+	}
+	return PackFiles(mergedFiles, mergedExec)
+}
+
+// DiffFileMaps 比较两份文件映射与可执行位差异；若 mountPrefix 非空且非 "."，输出路径带 "<mountPrefix>/" 前缀。
+func DiffFileMaps(curFiles, upFiles map[string][]byte, curExec, upExec map[string]bool, mountPrefix string) (bool, ArchiveDiff) {
+	prefix := ""
+	if mountPrefix != "" && mountPrefix != storage.SkillUpstreamRootMount {
+		prefix = strings.TrimRight(mountPrefix, "/") + "/"
+	}
+	var diff ArchiveDiff
+	for path, upData := range upFiles {
+		curData, ok := curFiles[path]
+		if !ok {
+			diff.Added = append(diff.Added, prefix+path)
+			continue
+		}
+		if !bytes.Equal(curData, upData) || curExec[path] != upExec[path] {
+			diff.Modified = append(diff.Modified, prefix+path)
+		}
+	}
+	for path := range curFiles {
+		if _, ok := upFiles[path]; !ok {
+			diff.Removed = append(diff.Removed, prefix+path)
+		}
+	}
+	sort.Strings(diff.Added)
+	sort.Strings(diff.Modified)
+	sort.Strings(diff.Removed)
+	return !diff.Empty(), diff
+}
+
+// BuildStubRootSkillMD 为无 --source 且以 reference skill 模式新建的 skill 生成最小合法根 SKILL.md。
+func BuildStubRootSkillMD(id, description string, upstreams []storage.SkillUpstream) []byte {
+	desc := strings.TrimSpace(description)
+	if desc == "" {
+		if len(upstreams) == 1 {
+			desc = fmt.Sprintf("Skill wrapping upstream reference %s", upstreams[0].Name)
+		} else {
+			desc = fmt.Sprintf("Skill aggregating %d upstream references", len(upstreams))
+		}
+	}
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "name: %s\n", id)
+	fmt.Fprintf(&b, "description: %s\n", strconv.Quote(desc))
+	b.WriteString("---\n\n")
+	fmt.Fprintf(&b, "# %s\n\n", id)
+	b.WriteString("## Local Notes\n\n")
+	b.WriteString("<!-- Add deployment URLs, senv credential references, routing rules, and local conventions here. -->\n")
+	if len(upstreams) > 0 {
+		b.WriteString("\n## References\n\n")
+		for _, u := range upstreams {
+			if u.IsRoot() {
+				continue
+			}
+			fmt.Fprintf(&b, "- `%s`: [`%s/SKILL.md`](%s/SKILL.md)\n", u.Name, u.Mount, u.Mount)
+		}
+	}
+	return []byte(b.String())
 }

@@ -12,13 +12,14 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/wii/senv/internal/skill"
+	"github.com/wii/senv/internal/storage"
 )
 
 func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 	_, _ = newAuditTestProject(t)
 	resetSkillFlags(t)
 
-	// 准备本地目录上游与 HTTP 单文件上游
+	// 准备本地目录上游与 HTTP 单文件上游（单根模式 --mount .）
 	upDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(upDir, "SKILL.md"), []byte("---\nname: transit\nversion: \"1.0.0\"\n---\n# v1\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -34,8 +35,9 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 	defer srv.Close()
 	skillUpstreamFetchOpts = skill.FetchOptions{HTTPClient: srv.Client()}
 
-	// 1. 通过 --upstream 直接新增两个 skill（不传 --source）
+	// 1. 通过 --upstream --mount . 直接新增两个单根镜像 skill（不传 --source）
 	skillAddUpstream = upDir
+	skillAddUpstreamMount = storage.SkillUpstreamRootMount
 	skillGroup = "tools"
 	skillAddExtra = "Local extra notes"
 	out := captureStdout(t, func() {
@@ -49,6 +51,7 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 
 	skillSource = ""
 	skillAddUpstream = srv.URL + "/skill.md"
+	skillAddUpstreamMount = storage.SkillUpstreamRootMount
 	skillGroup = "svc"
 	skillAddExtra = ""
 	_ = captureStdout(t, func() {
@@ -57,13 +60,13 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 		}
 	})
 
-	// show 与 list 展示 Upstream
+	// show 与 list 展示 Upstreams
 	showOut := captureStdout(t, func() {
 		if err := skillShowCmd.RunE(&cobra.Command{}, []string{"vanta"}); err != nil {
 			t.Fatalf("show vanta: %v", err)
 		}
 	})
-	if !strings.Contains(showOut, "Upstream: "+srv.URL+"/skill.md") {
+	if !strings.Contains(showOut, "Upstreams (1):") || !strings.Contains(showOut, srv.URL+"/skill.md") {
 		t.Fatalf("show output missing upstream:\n%s", showOut)
 	}
 
@@ -76,7 +79,7 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 	if err := runSkillCheckUpstream(checkCmd, nil); err != nil {
 		t.Fatalf("check-upstream when up-to-date: %v (out=%s err=%s)", err, buf.String(), errBuf.String())
 	}
-	if !strings.Contains(buf.String(), "2 up-to-date, 0 outdated") {
+	if !strings.Contains(buf.String(), "2 up-to-date, 0 outdated, 0 conflict") {
 		t.Fatalf("unexpected check output:\n%s", buf.String())
 	}
 
@@ -93,7 +96,7 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 	skillCheckUpJSON = true
 	skillCheckUpExitCode = true
 	err := runSkillCheckUpstream(checkCmd, nil)
-	if err == nil || !strings.Contains(err.Error(), "2 skill(s) outdated") {
+	if err == nil || !strings.Contains(err.Error(), "2 skill(s) outdated or conflicted") {
 		t.Fatalf("expected outdated exit error, got %v", err)
 	}
 	var parsed []skill.UpstreamCheckResult
@@ -156,8 +159,136 @@ func TestSkillUpstreamCLIFlowCheckAndPull(t *testing.T) {
 	if err := runSkillCheckUpstream(checkCmd, nil); err != nil {
 		t.Fatalf("check-upstream after pull: %v", err)
 	}
-	if !strings.Contains(buf.String(), "2 up-to-date, 0 outdated") {
+	if !strings.Contains(buf.String(), "2 up-to-date, 0 outdated, 0 conflict") {
 		t.Fatalf("expected all up-to-date after pull:\n%s", buf.String())
+	}
+}
+
+func TestSkillMultiUpstreamSubcommandsAndConflictCLI(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	// 创建聚合型父 skill（publish 形态）
+	pubSrc := writeSkillFixture(t, "publish")
+	skillSource = pubSrc
+	_ = captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"publish"}); err != nil {
+			t.Fatalf("add publish: %v", err)
+		}
+	})
+
+	blogDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blogDir, "SKILL.md"), []byte("---\nname: solo-blog\nversion: 1.0.0\n---\n# Blog v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	transitBody := "# Transit Reference v1\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/markdown")
+		_, _ = w.Write([]byte(transitBody))
+	}))
+	defer srv.Close()
+	skillUpstreamFetchOpts = skill.FetchOptions{HTTPClient: srv.Client()}
+
+	// 1. skill upstream add（带 --pull 和不带 --pull）
+	var buf, errBuf bytes.Buffer
+	addUpCmd := &cobra.Command{}
+	addUpCmd.SetOut(&buf)
+	addUpCmd.SetErr(&errBuf)
+	skillUpAddMount = ""
+	skillUpAddPull = true
+	if err := runSkillUpstreamAdd(addUpCmd, []string{"publish", "solo-blog", blogDir}); err != nil {
+		t.Fatalf("upstream add solo-blog --pull: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Bound upstream solo-blog [references/solo-blog]") ||
+		!strings.Contains(buf.String(), "Pulled solo-blog into publish: v1 -> v2") {
+		t.Fatalf("unexpected upstream add --pull output:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	skillUpAddPull = false
+	if err := runSkillUpstreamAdd(addUpCmd, []string{"publish", "transit", srv.URL + "/skill.md"}); err != nil {
+		t.Fatalf("upstream add transit: %v", err)
+	}
+
+	// 2. skill upstream list --json
+	buf.Reset()
+	listCmd := &cobra.Command{}
+	listCmd.SetOut(&buf)
+	skillUpListJSON = true
+	if err := runSkillUpstreamList(listCmd, []string{"publish"}); err != nil {
+		t.Fatalf("upstream list: %v", err)
+	}
+	var ups []storage.SkillUpstream
+	if err := json.Unmarshal(buf.Bytes(), &ups); err != nil || len(ups) != 2 {
+		t.Fatalf("upstream list json = %s, err=%v", buf.String(), err)
+	}
+	skillUpListJSON = false
+
+	// 3. pull --upstream transit --yes 仅拉取 transit
+	buf.Reset()
+	errBuf.Reset()
+	pullCmd := &cobra.Command{}
+	pullCmd.SetOut(&buf)
+	pullCmd.SetErr(&errBuf)
+	skillPullNames = []string{"transit"}
+	skillPullYes = true
+	if err := runSkillPull(pullCmd, []string{"publish"}); err != nil {
+		t.Fatalf("pull --upstream transit: %v", err)
+	}
+	if !strings.Contains(buf.String(), "pulled publish [default]: v2 -> v3") || !strings.Contains(buf.String(), "[transit]") {
+		t.Fatalf("unexpected single-upstream pull output:\n%s", buf.String())
+	}
+
+	// 4. 本地手工修改 references/transit/SKILL.md 后 add --force → 上游更新 → pull 拦截 conflict，--force 覆盖
+	if err := os.MkdirAll(filepath.Join(pubSrc, "references", "transit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubSrc, "references", "transit", "SKILL.md"), []byte("# Hand edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillSource = pubSrc
+	skillForce = true
+	skillAddUpstream = ""
+	_ = captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"publish"}); err != nil {
+			t.Fatalf("add --force local edit: %v", err)
+		}
+	})
+	transitBody = "# Transit Reference v2\n"
+
+	buf.Reset()
+	errBuf.Reset()
+	skillPullForce = false
+	if err := runSkillPull(pullCmd, []string{"publish"}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected conflict error without --force, got err=%v out=%s", err, buf.String())
+	}
+	buf.Reset()
+	errBuf.Reset()
+	skillPullForce = true
+	if err := runSkillPull(pullCmd, []string{"publish"}); err != nil {
+		t.Fatalf("pull --force should succeed: %v (err=%s)", err, errBuf.String())
+	}
+
+	// 5. upstream edit & remove
+	buf.Reset()
+	editUpCmd := &cobra.Command{}
+	editUpCmd.SetOut(&buf)
+	skillUpEditMount = "references/custom-blog"
+	if err := runSkillUpstreamEdit(editUpCmd, []string{"publish", "solo-blog"}); err != nil {
+		t.Fatalf("upstream edit: %v", err)
+	}
+	if !strings.Contains(buf.String(), "[references/custom-blog]") {
+		t.Fatalf("unexpected upstream edit output: %s", buf.String())
+	}
+
+	buf.Reset()
+	rmCmd := &cobra.Command{}
+	rmCmd.SetOut(&buf)
+	if err := runSkillUpstreamRemove(rmCmd, []string{"publish", "solo-blog"}); err != nil {
+		t.Fatalf("upstream remove: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Unbound upstream solo-blog from publish") {
+		t.Fatalf("unexpected upstream remove output: %s", buf.String())
 	}
 }
 
@@ -173,7 +304,7 @@ func TestSkillEditUpstreamBindAndClear(t *testing.T) {
 		}
 	})
 
-	// 绑定 upstream
+	// 绑定 upstream（默认挂载 references/local-only）
 	editCmd := &cobra.Command{}
 	editCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "")
 	_ = editCmd.Flags().Set("upstream", src)
@@ -187,7 +318,7 @@ func TestSkillEditUpstreamBindAndClear(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if !strings.Contains(showOut, "Upstream: "+filepath.ToSlash(filepath.Clean(src))) {
+	if !strings.Contains(showOut, filepath.ToSlash(filepath.Clean(src))) || !strings.Contains(showOut, "[references/local-only]") {
 		t.Fatalf("expected upstream in show:\n%s", showOut)
 	}
 
@@ -205,7 +336,154 @@ func TestSkillEditUpstreamBindAndClear(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if strings.Contains(showOut2, "Upstream:") {
-		t.Fatalf("upstream should be cleared:\n%s", showOut2)
+	if strings.Contains(showOut2, "Upstreams (") {
+		t.Fatalf("upstreams should be cleared:\n%s", showOut2)
+	}
+}
+
+func TestSkillMultiUpstreamEndToEndApplyAndRollback(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	projDir := t.TempDir()
+	pubDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(pubDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubDir, "SKILL.md"), []byte("---\nname: publish\ndescription: router\n---\n# Publish Router\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubDir, "scripts", "preflight.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	blogDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(blogDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blogDir, "SKILL.md"), []byte("---\nname: solo-blog\nversion: 1.0.0\n---\n# Blog v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blogDir, "scripts", "mcp.sh"), []byte("#!/bin/sh\necho mcp\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	learnFile := filepath.Join(t.TempDir(), "learn.md")
+	if err := os.WriteFile(learnFile, []byte("# Learn Reference (no frontmatter name)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. publish: add -> bind 3 upstreams (dir + file + missing) -> pull -> apply -> verify applied tree
+	skillSource = pubDir
+	_ = captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"publish"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var buf, errBuf bytes.Buffer
+	addUpCmd := &cobra.Command{}
+	addUpCmd.SetOut(&buf)
+	addUpCmd.SetErr(&errBuf)
+	for _, spec := range [][2]string{
+		{"solo-blog", blogDir},
+		{"learn-publish", learnFile},
+		{"missing-sub", "~/definitely-not-existing-repo"},
+	} {
+		skillUpAddMount = ""
+		skillUpAddPull = false
+		if err := runSkillUpstreamAdd(addUpCmd, []string{"publish", spec[0], spec[1]}); err != nil {
+			t.Fatalf("bind %s: %v", spec[0], err)
+		}
+	}
+	pullCmd := &cobra.Command{}
+	pullCmd.SetOut(&buf)
+	pullCmd.SetErr(&errBuf)
+	skillPullYes = true
+	if err := runSkillPull(pullCmd, []string{"publish"}); err != nil {
+		t.Fatalf("pull publish: %v", err)
+	}
+
+	applyCmd := &cobra.Command{}
+	applyCmd.SetOut(&buf)
+	applyCmd.SetErr(&errBuf)
+	skillApplyScope = storage.SkillScopeProject
+	skillApplyDir = projDir
+	skillApplyTargets = []string{storage.SkillTargetAgents}
+	skillApplyYes = true
+	if err := runSkillApply(applyCmd, []string{"publish"}); err != nil {
+		t.Fatalf("apply publish: %v", err)
+	}
+	pubRoot := filepath.Join(projDir, ".agents", "skills", "publish")
+	for _, rel := range []string{
+		"SKILL.md",
+		"scripts/preflight.sh",
+		"references/solo-blog/SKILL.md",
+		"references/solo-blog/scripts/mcp.sh",
+		"references/learn-publish/SKILL.md",
+	} {
+		if _, err := os.Stat(filepath.Join(pubRoot, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("applied publish missing %s: %v", rel, err)
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(pubRoot, "references", "solo-blog", "scripts", "mcp.sh")); err != nil || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("mounted script executable bit lost: mode=%v err=%v", fi, err)
+	}
+
+	// 2. lwiki: add without --source (default reference stub root) -> apply -> verify stub + reference
+	skillSource = ""
+	skillAddUpstream = learnFile
+	skillAddUpstreamName = "llmwiki"
+	skillAddUpstreamMount = ""
+	_ = captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"lwiki"}); err != nil {
+			t.Fatalf("add lwiki stub: %v", err)
+		}
+	})
+	if err := runSkillApply(applyCmd, []string{"lwiki"}); err != nil {
+		t.Fatalf("apply lwiki: %v", err)
+	}
+	stubBytes, err := os.ReadFile(filepath.Join(projDir, ".agents", "skills", "lwiki", "SKILL.md"))
+	if err != nil || !strings.Contains(string(stubBytes), "references/llmwiki/SKILL.md") {
+		t.Fatalf("lwiki stub SKILL.md invalid: %s err=%v", string(stubBytes), err)
+	}
+
+	// 3. transit: single root mount "." + extra_info -> pull update -> apply -> verify extra_info preserved
+	transitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(transitDir, "SKILL.md"), []byte("---\nname: transit\nversion: 1.0.0\n---\n# Transit v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillAddUpstream = transitDir
+	skillAddUpstreamName = ""
+	skillAddUpstreamMount = storage.SkillUpstreamRootMount
+	skillAddExtra = "## Instances\n- https://transit.lan"
+	_ = captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"transit"}); err != nil {
+			t.Fatalf("add transit root: %v", err)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(transitDir, "SKILL.md"), []byte("---\nname: transit\nversion: 1.1.0\n---\n# Transit v1.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSkillPull(pullCmd, []string{"transit"}); err != nil {
+		t.Fatalf("pull transit: %v", err)
+	}
+	if err := runSkillApply(applyCmd, []string{"transit"}); err != nil {
+		t.Fatalf("apply transit: %v", err)
+	}
+	transitApplied, err := os.ReadFile(filepath.Join(projDir, ".agents", "skills", "transit", "SKILL.md"))
+	if err != nil || !strings.Contains(string(transitApplied), "# Transit v1.1") || !strings.Contains(string(transitApplied), "https://transit.lan") {
+		t.Fatalf("transit applied SKILL.md missing update or extra_info:\n%s", string(transitApplied))
+	}
+
+	// 4. version rollback: switch publish back to v1 and verify references/solo-blog removed on re-apply
+	verCmd := &cobra.Command{}
+	verCmd.SetOut(&buf)
+	if err := skillVersionUseCmd.RunE(verCmd, []string{"publish@v1"}); err != nil {
+		t.Fatalf("rollback publish@v1: %v", err)
+	}
+	if err := runSkillApply(applyCmd, []string{"publish"}); err != nil {
+		t.Fatalf("re-apply publish@v1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(pubRoot, "references", "solo-blog", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected rolled-back publish@v1 to not have references/solo-blog/SKILL.md, err=%v", err)
 	}
 }

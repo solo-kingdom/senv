@@ -83,3 +83,63 @@ func TestMergeSkillIndex3Way(t *testing.T) {
 		t.Fatalf("conflicts = %v, want [skill:butler]", conflicts2)
 	}
 }
+
+func TestMergeSkillIndex3WayMultiUpstreams(t *testing.T) {
+	base := &storage.SkillIndex{
+		Skills: map[string]storage.SkillEntry{
+			"publish": {
+				ID:             "publish",
+				Group:          "on-demand",
+				CurrentVersion: "v1",
+				Upstreams: []storage.SkillUpstream{
+					{Name: "solo-blog", Source: "~/blog", Mount: "references/solo-blog"},
+				},
+			},
+			"lwiki": {
+				ID:             "lwiki",
+				Group:          "on-demand",
+				CurrentVersion: "v1",
+			},
+		},
+	}
+	local := &storage.SkillIndex{
+		Skills: map[string]storage.SkillEntry{
+			"publish": {
+				ID:             "publish",
+				Group:          "on-demand",
+				CurrentVersion: "v2",
+				Upstreams: []storage.SkillUpstream{
+					{Name: "solo-blog", Source: "~/blog", Mount: "references/solo-blog"},
+					{Name: "transit", Source: "https://transit.lan/skill.md", Mount: "references/transit"},
+				},
+			},
+			"lwiki": base.Skills["lwiki"],
+		},
+	}
+	remote := &storage.SkillIndex{
+		Skills: map[string]storage.SkillEntry{
+			"publish": base.Skills["publish"],
+			"lwiki": {
+				ID:             "lwiki",
+				Group:          "on-demand",
+				CurrentVersion: "v2",
+				Upstreams: []storage.SkillUpstream{
+					{Name: "llmwiki", Source: "https://wiki.lan/skill.md", Mount: "references/llmwiki"},
+				},
+			},
+		},
+	}
+	merged, conflicts, err := MergeSkillIndex3Way(base, local, remote)
+	if err != nil {
+		t.Fatalf("MergeSkillIndex3Way: %v", err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("unexpected conflicts: %v", conflicts)
+	}
+	if len(merged.Skills["publish"].Upstreams) != 2 {
+		t.Fatalf("publish upstreams = %+v, want 2", merged.Skills["publish"].Upstreams)
+	}
+	if len(merged.Skills["lwiki"].Upstreams) != 1 || merged.Skills["lwiki"].Upstreams[0].Name != "llmwiki" {
+		t.Fatalf("lwiki upstreams = %+v, want [llmwiki]", merged.Skills["lwiki"].Upstreams)
+	}
+}
