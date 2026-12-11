@@ -280,7 +280,15 @@ func printAutoPushWarning(out io.Writer, dirty int, err error) {
 		if conflict.MetadataConflict {
 			items = append(items, "vault/metadata")
 		}
-		fmt.Fprintf(out, "⚠ %d 条推送冲突：%s；运行 senv sync 解决\n", dirty, strings.Join(items, ", "))
+		conflictCount := len(items)
+		if conflictCount == 0 {
+			conflictCount = dirty
+		}
+		if dirty > conflictCount {
+			fmt.Fprintf(out, "⚠ %d 条推送冲突（共 %d 条待推送）：%s；运行 senv sync 解决\n", conflictCount, dirty, strings.Join(items, ", "))
+		} else {
+			fmt.Fprintf(out, "⚠ %d 条推送冲突：%s；运行 senv sync 解决\n", conflictCount, strings.Join(items, ", "))
+		}
 		return
 	}
 	if provider.IsTimeout(err) {

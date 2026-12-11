@@ -22,6 +22,7 @@ import (
 	"github.com/wii/senv/internal/session"
 	"github.com/wii/senv/internal/skill"
 	"github.com/wii/senv/internal/storage"
+	"github.com/wii/senv/internal/text"
 )
 
 type fakeRichSyncServer struct {
@@ -652,5 +653,125 @@ func buildTestConflictAuthFromKey(key []byte, epoch int) renderconflict.Auth {
 		KeyEpoch:            epoch,
 		RemoteKeyEpoch:      epoch,
 		RemoteKeyCompatible: true,
+	}
+}
+
+// 场景：双端对同一 text 条目（如 profile/preferences）并发末尾追加 + 同批携带另一条无冲突待推送 →
+// senv sync 自动按精确 base 完成三方合并并推完同批无冲突条目；同一行冲突与 llm-keys 严格 fail-closed。
+func TestSyncAuto3WayMergeTextAndFailClosed(t *testing.T) {
+	t.Setenv("SENV_ALLOW_INSECURE_HTTP", "1")
+	isolateSessionCache(t)
+	srv := newFakeRichSyncServer()
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	const pw = "text-3way-pw"
+	nodeA := setupSyncNodeFromExisting(t, ts.URL, pw, true)
+	txtA := text.NewManager(nodeA.store, pw)
+
+	if err := txtA.AddGroup("profile", "profile texts"); err != nil {
+		t.Fatal(err)
+	}
+	baseVal := "# preferences\n- 2026-12-09: rule A"
+	if err := txtA.Set("profile", "preferences", baseVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("init-pref"); err != nil {
+		t.Fatalf("nodeA init sync: %v", err)
+	}
+
+	nodeB := setupSyncNodeFromExisting(t, ts.URL, pw, false)
+	txtB := text.NewManager(nodeB.store, pw)
+
+	// 1. 双端各自往末尾追加不同行，同时 nodeB 还有另一条无冲突 text 待推送
+	if err := txtA.Set("profile", "preferences", baseVal+"\n- 2026-12-10: from-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("nodeA-append"); err != nil {
+		t.Fatalf("nodeA push append: %v", err)
+	}
+
+	if err := txtB.Set("profile", "preferences", baseVal+"\n- 2026-12-10: from-B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txtB.Set("profile", "extra", "unrelated-pending"); err != nil {
+		t.Fatal(err)
+	}
+
+	useNodeAsActiveCLI(t, nodeB)
+	var out bytes.Buffer
+	sCmd := &cobra.Command{Use: "sync"}
+	sCmd.SetOut(&out)
+	sCmd.SetErr(&out)
+	syncNoInteractive = true
+	t.Cleanup(func() { syncNoInteractive = false })
+	if err := runServerSync(sCmd, nodeB.sp); err != nil {
+		t.Fatalf("runServerSync auto 3-way text merge: %v\nout=%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "已自动三方合并 1 条文本冲突（profile/preferences）") {
+		t.Fatalf("expected auto text merge output, got:\n%s", out.String())
+	}
+
+	// 校验 nodeA 拉回后同时拥有双端追加行以及 nodeB 的无冲突 extra 条目
+	if err := nodeA.sp.Sync("nodeA-pull-merged"); err != nil {
+		t.Fatalf("nodeA pull merged: %v", err)
+	}
+	gotPref, err := txtA.Get("profile", "preferences")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotPref, "from-A") || !strings.Contains(gotPref, "from-B") {
+		t.Fatalf("merged preferences missing sides:\n%s", gotPref)
+	}
+	if gotExtra, err := txtA.Get("profile", "extra"); err != nil || gotExtra != "unrelated-pending" {
+		t.Fatalf("expected unrelated pending pushed too, got %q err=%v", gotExtra, err)
+	}
+
+	// 2. 双端修改同一行 → 必须 fail-closed 报 SyncConflictError
+	if err := txtA.Set("profile", "preferences", "# preferences-A\n- 2026-12-09: rule A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("nodeA-overlap"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txtB.Set("profile", "preferences", "# preferences-B\n- 2026-12-09: rule A"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = runServerSync(sCmd, nodeB.sp)
+	var conflictErr *provider.SyncConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected SyncConflictError on overlapping line edit, got: %v", err)
+	}
+
+	// 3. 保留组 llm-keys 绝不自动三方合并（即使纯追加也 fail-closed）
+	if err := nodeB.sp.AcceptRemote(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("A-align"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txtA.Set("llm-keys", "openai", "k1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("A-llm-init"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.sp.Sync("B-llm-pull"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txtA.Set("llm-keys", "openai", "k1\nk2-A\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.sp.Sync("A-llm-append"); err != nil {
+		t.Fatal(err)
+	}
+	if err := txtB.Set("llm-keys", "openai", "k1\nk2-B\n"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = runServerSync(sCmd, nodeB.sp)
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("llm-keys must never auto-merge, got: %v", err)
 	}
 }

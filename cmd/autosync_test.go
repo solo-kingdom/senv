@@ -84,8 +84,14 @@ func TestAutoPushWarningsDoNotChangeExitStatus(t *testing.T) {
 		Kind: "env", Grp: "prod", Key: "API_KEY", CurrentRevision: 3,
 	}}}
 	printAutoPushWarning(&out, 1, conflict)
-	if !strings.Contains(out.String(), "1 条推送冲突") || !strings.Contains(out.String(), "env/prod/API_KEY") || !strings.Contains(out.String(), "senv sync") {
+	if !strings.Contains(out.String(), "1 条推送冲突：") || !strings.Contains(out.String(), "env/prod/API_KEY") || !strings.Contains(out.String(), "senv sync") {
 		t.Fatalf("conflict warning = %q", out.String())
+	}
+
+	out.Reset()
+	printAutoPushWarning(&out, 4, conflict)
+	if !strings.Contains(out.String(), "1 条推送冲突（共 4 条待推送）：env/prod/API_KEY") {
+		t.Fatalf("conflict warning with extra pending = %q", out.String())
 	}
 }
 

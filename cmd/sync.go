@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -148,6 +149,17 @@ func runServerSync(cmd *cobra.Command, sp *provider.ServerProvider) error {
 						return finishSyncAfterResolution(ctx, cmd.OutOrStdout(), target, sp)
 					}
 					conflictErr = remAfterMerge
+				}
+
+				if mergedTexts, remAfterText, textMergeErr := tryMergeTextConflicts(ctx, sp, conflictErr, auth); textMergeErr != nil {
+					return textMergeErr
+				} else if len(mergedTexts) > 0 {
+					fmt.Fprintf(cmd.OutOrStdout(), "✓ 已自动三方合并 %d 条文本冲突（%s）\n", len(mergedTexts), strings.Join(mergedTexts, ", "))
+					if remAfterText == nil {
+						auditOp(session.AuditOpConflict, target, true, fmt.Sprintf("自动三方合并 %d 条文本冲突", len(mergedTexts)))
+						return finishSyncAfterResolution(ctx, cmd.OutOrStdout(), target, sp)
+					}
+					conflictErr = remAfterText
 				}
 			}
 

@@ -392,3 +392,130 @@ func tryMergeSkillIndexConflict(
 		Metadata:         conflictErr.Metadata,
 	}, nil
 }
+
+// tryMergeTextConflicts 对非保留组（跳过 llm-keys）且双方未删除的 text 冲突，
+// 按精确共同祖先（local.Revision）尝试无冲突三方自动合并（纯末尾追加或非重叠行修改）。
+// 任何重叠、同点插入或描述分歧均 fail-closed 保留给后续人工/规则裁决。
+func tryMergeTextConflicts(
+	ctx context.Context,
+	sp *provider.ServerProvider,
+	conflictErr *provider.SyncConflictError,
+	auth renderconflict.Auth,
+) ([]string, *provider.SyncConflictError, error) {
+	if conflictErr == nil || len(auth.Key) == 0 || !auth.RemoteKeyCompatible {
+		return nil, conflictErr, nil
+	}
+
+	localAuth := renderconflict.Auth{
+		Key:                 auth.Key,
+		KeyEpoch:            auth.KeyEpoch,
+		RemoteKeyEpoch:      auth.KeyEpoch,
+		RemoteKeyCompatible: true,
+	}
+
+	var plan provider.ResolutionPlan
+	mergedIDs := make(map[string]bool)
+	var mergedLabels []string
+
+	for _, d := range conflictErr.Details {
+		if d.Kind != provider.KindText || d.Local.Deleted || d.Remote.Deleted || d.Local.Revision <= 0 {
+			continue
+		}
+		if strings.EqualFold(d.Grp, "llm-keys") {
+			continue
+		}
+
+		hist, err := sp.History(ctx, provider.HistoryFilter{
+			Kind:  provider.KindText,
+			Grp:   d.Grp,
+			Key:   d.Key,
+			Limit: 20,
+		})
+		if err != nil {
+			continue
+		}
+		var baseCipher []byte
+		for _, hv := range hist {
+			if hv.Revision == d.Local.Revision && !hv.Deleted {
+				baseCipher = hv.Ciphertext
+				break
+			}
+		}
+		if len(baseCipher) == 0 {
+			continue
+		}
+
+		localPlain, err := renderconflict.DecryptEntryPayload(provider.KindText, d.Grp, d.Key, d.Local.Ciphertext, localAuth)
+		if err != nil {
+			continue
+		}
+		remotePlain, err := renderconflict.DecryptEntryPayload(provider.KindText, d.Grp, d.Key, d.Remote.Ciphertext, auth)
+		if err != nil {
+			continue
+		}
+		basePlain, err := renderconflict.DecryptEntryPayload(provider.KindText, d.Grp, d.Key, baseCipher, auth)
+		if err != nil {
+			continue
+		}
+
+		var baseEntry, localEntry, remoteEntry storage.TextEntry
+		if storage.FromJSON(basePlain, &baseEntry) != nil ||
+			storage.FromJSON(localPlain, &localEntry) != nil ||
+			storage.FromJSON(remotePlain, &remoteEntry) != nil {
+			continue
+		}
+
+		mergedEntry, ok := renderconflict.MergeTextEntry3Way(baseEntry, localEntry, remoteEntry)
+		if !ok {
+			continue
+		}
+		mergedCipher, err := renderconflict.EncryptMergedTextEntry(d.Grp, d.Key, mergedEntry, auth)
+		if err != nil {
+			continue
+		}
+
+		plan.Items = append(plan.Items, provider.ConflictResolution{
+			Kind:                   provider.KindText,
+			Grp:                    d.Grp,
+			Key:                    d.Key,
+			Decision:               provider.ResolutionMerged,
+			MergedCiphertext:       mergedCipher,
+			ExpectedLocalHash:      d.Local.Hash,
+			ExpectedRemoteRevision: d.Remote.Revision,
+		})
+		mapID := d.Kind + "\x00" + d.Grp + "\x00" + d.Key
+		mergedIDs[mapID] = true
+		mergedLabels = append(mergedLabels, fmt.Sprintf("%s/%s", d.Grp, d.Key))
+	}
+
+	if len(plan.Items) == 0 {
+		return nil, conflictErr, nil
+	}
+	if err := sp.ResolveConflicts(ctx, plan); err != nil {
+		return nil, conflictErr, err
+	}
+
+	var remDetails []provider.ConflictDetail
+	var remConflicts []provider.Conflict
+	for _, d := range conflictErr.Details {
+		if mergedIDs[d.Kind+"\x00"+d.Grp+"\x00"+d.Key] {
+			continue
+		}
+		remDetails = append(remDetails, d)
+	}
+	for _, c := range conflictErr.Conflicts {
+		if mergedIDs[c.Kind+"\x00"+c.Grp+"\x00"+c.Key] {
+			continue
+		}
+		remConflicts = append(remConflicts, c)
+	}
+	if len(remDetails) == 0 && !conflictErr.MetadataConflict {
+		return mergedLabels, nil, nil
+	}
+	return mergedLabels, &provider.SyncConflictError{
+		Conflicts:        remConflicts,
+		MetadataConflict: conflictErr.MetadataConflict,
+		Details:          remDetails,
+		Metadata:         conflictErr.Metadata,
+	}, nil
+}
