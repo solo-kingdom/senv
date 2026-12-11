@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/wii/senv/internal/provider"
+	"github.com/wii/senv/internal/skill"
 	"github.com/wii/senv/internal/storage"
 )
 
@@ -36,14 +37,20 @@ func resetSkillFlags(t *testing.T) {
 		skillAddDefault, skillAddNoDefault = false, false
 		skillAddScope, skillAddInstallPath, skillAddTargets = "", "", nil
 		skillAddExtra, skillAddExtraFile = "", ""
+		skillAddUpstream = ""
 		skillAddVersion, skillAddNote = "", ""
 		skillEditGroup, skillEditDescription, skillEditDefault = "", "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
+		skillEditUpstream = ""
 		skillListGroup, skillListDefaultOnly, skillListScope, skillListJSON = "", false, "", false
 		skillVersionListJSON = false
 		skillGrpDescription, skillGrpDefault, skillGrpEditDefault = "", false, ""
 		skillGrpScope, skillGrpInstallPath, skillGrpTargets = "", "", nil
+		skillUpstreamFetchOpts = skill.FetchOptions{}
+		skillCheckUpGroup, skillCheckUpAll, skillCheckUpJSON, skillCheckUpExitCode = "", false, false, false
+		skillPullGroup, skillPullAll, skillPullDryRun, skillPullYes = "", false, false, false
+		skillPullVersion, skillPullNote = "", ""
 	}
 	reset()
 	t.Cleanup(reset)
@@ -54,7 +61,7 @@ func TestSkillCommandSurface(t *testing.T) {
 	for _, c := range skillCmd.Commands() {
 		names[c.Name()] = true
 	}
-	for _, want := range []string{"add", "edit", "list", "show", "remove", "group", "version", "apply", "unapply"} {
+	for _, want := range []string{"add", "edit", "list", "show", "remove", "group", "version", "apply", "unapply", "check-upstream", "pull"} {
 		if !names[want] {
 			t.Errorf("skill %s is missing", want)
 		}
@@ -172,12 +179,15 @@ func TestSkillAddErrors(t *testing.T) {
 }
 
 func TestSkillAddRequiresSource(t *testing.T) {
-	flag := skillAddCmd.Flags().Lookup("source")
-	if flag == nil {
+	if skillAddCmd.Flags().Lookup("source") == nil {
 		t.Fatal("--source flag missing")
 	}
-	if ann := flag.Annotations[cobra.BashCompOneRequiredFlag]; len(ann) == 0 || ann[0] != "true" {
-		t.Fatalf("--source must be marked required, annotations = %v", flag.Annotations)
+	if skillAddCmd.Flags().Lookup("upstream") == nil {
+		t.Fatal("--upstream flag missing")
+	}
+	resetSkillFlags(t)
+	if err := skillAddCmd.RunE(&cobra.Command{}, []string{"demo"}); err == nil || !strings.Contains(err.Error(), "--source") {
+		t.Fatalf("add without --source or --upstream must fail, got %v", err)
 	}
 }
 

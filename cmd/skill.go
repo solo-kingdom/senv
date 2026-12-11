@@ -41,6 +41,7 @@ var (
 	skillAddTargets     []string
 	skillAddExtra       string
 	skillAddExtraFile   string
+	skillAddUpstream    string
 	skillAddVersion     string
 	skillAddNote        string
 
@@ -52,6 +53,7 @@ var (
 	skillEditTargets     []string
 	skillEditExtra       string
 	skillEditExtraFile   string
+	skillEditUpstream    string
 
 	skillListGroup       string
 	skillListDefaultOnly bool
@@ -142,18 +144,26 @@ func readSkillExtraInput(inline, filePath string, inlineSet, fileSet bool) (stri
 }
 
 var skillAddCmd = &cobra.Command{
-	Use:   "add <id> --source <dir>",
-	Short: "Add a skill directory to the vault",
-	Long: `Pack a skill directory into an encrypted vault entry.
-The directory content becomes the skill root, so SKILL.md must sit directly
-inside --source and its frontmatter 'name' must equal <id>. Symbolic links and
-special files are rejected; a regular .senv-owned marker file at the root is skipped.
+	Use:   "add <id> --source <dir|file> | --upstream <path|url>",
+	Short: "Add a skill directory, file, or upstream URL to the vault",
+	Long: `Pack a skill directory (or single SKILL.md file / HTTP(S) upstream URL) into an
+encrypted vault entry. For a directory, its content becomes the skill root so
+SKILL.md must sit directly inside --source and its frontmatter 'name' must equal
+<id>. Symbolic links and special files are rejected; a regular .senv-owned marker
+file at the root is skipped.
+
+Provide --upstream alone to fetch and bind an upstream source (local ~/... or
+absolute directory/file path, or http(s)://.../skill.md) in one step, or pass both
+--source and --upstream to pack locally while recording the upstream binding.
 
 Use --force to replace an existing skill's archive; omitted metadata flags
-(group, description, install policy) are preserved from the existing entry.`,
+(group, description, install policy, extra_info, upstream) are preserved.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id := args[0]
+		if strings.TrimSpace(skillSource) == "" && strings.TrimSpace(skillAddUpstream) == "" {
+			return fmt.Errorf("specify --source <dir|file> or --upstream <path|url>")
+		}
 		if skillAddDefault && skillAddNoDefault {
 			return fmt.Errorf("--default-install and --no-default-install cannot be used together")
 		}
@@ -176,9 +186,16 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 		if err != nil {
 			return err
 		}
+		src := strings.TrimSpace(skillSource)
+		if strings.HasPrefix(src, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil {
+				src = filepath.Join(home, src[2:])
+			}
+		}
+		upstreamSet := (cmd != nil && cmd.Flags().Changed("upstream")) || strings.TrimSpace(skillAddUpstream) != ""
 		entry, err := mgr.Add(skill.AddOptions{
 			ID:             id,
-			SourceDir:      skillSource,
+			SourceDir:      src,
 			Group:          skillGroup,
 			Description:    skillDescription,
 			DescriptionSet: descSet,
@@ -188,6 +205,9 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			Targets:        skillAddTargets,
 			ExtraInfo:      extraVal,
 			ExtraInfoSet:   extraSet,
+			Upstream:       skillAddUpstream,
+			UpstreamSet:    upstreamSet,
+			Fetch:          skillUpstreamFetchOpts,
 			Version:        skillAddVersion,
 			Note:           skillAddNote,
 			Force:          skillForce,
@@ -273,8 +293,15 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 			}
 			changed++
 		}
+		if cmd.Flags().Changed("upstream") {
+			opts.UpstreamSet = true
+			if !isInheritToken(skillEditUpstream) {
+				opts.Upstream = skillEditUpstream
+			}
+			changed++
+		}
 		if changed == 0 {
-			return fmt.Errorf("specify at least one field to edit (--group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file)")
+			return fmt.Errorf("specify at least one field to edit (--group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream)")
 		}
 		mgr, err := getSkillManager()
 		if err != nil {
@@ -399,6 +426,9 @@ var skillListCmd = &cobra.Command{
 				if it.Entry.Description != "" {
 					fmt.Printf("      Description: %s\n", it.Entry.Description)
 				}
+				if it.Entry.Upstream != "" {
+					fmt.Printf("      Upstream: %s\n", it.Entry.Upstream)
+				}
 				fmt.Printf("      Updated: %s\n", it.Entry.UpdatedAt)
 			}
 		}
@@ -444,6 +474,9 @@ var skillShowCmd = &cobra.Command{
 			}
 		}
 		fmt.Printf("Description: %s\n", e.Description)
+		if e.Upstream != "" {
+			fmt.Printf("Upstream: %s\n", e.Upstream)
+		}
 		fmt.Printf("Default Install: %t%s\n", p.DefaultInstall, inheritSuffix(p.DefaultInstallInherited))
 		fmt.Printf("Install Scope: %s%s\n", p.InstallScope, inheritSuffix(p.InstallScopeInherited))
 		if p.InstallScope == storage.SkillScopeProject {
@@ -887,7 +920,7 @@ func init() {
 		addRefreshFlag(c)
 	}
 
-	skillAddCmd.Flags().StringVar(&skillSource, "source", "", "skill source directory (SKILL.md at its root)")
+	skillAddCmd.Flags().StringVar(&skillSource, "source", "", "skill source directory or single SKILL.md file")
 	skillAddCmd.Flags().StringVar(&skillGroup, "group", "", "group name (default: default; with --force keeps the existing group)")
 	skillAddCmd.Flags().StringVar(&skillDescription, "description", "", "human-readable description")
 	skillAddCmd.Flags().BoolVar(&skillAddDefault, "default-install", false, "mark this skill for 'skill apply --default'")
@@ -897,10 +930,11 @@ func init() {
 	skillAddCmd.Flags().StringArrayVar(&skillAddTargets, "target", nil, "target roots: agents, claude, or all (omitted = inherit group)")
 	skillAddCmd.Flags().StringVar(&skillAddExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (do not put secrets)")
 	skillAddCmd.Flags().StringVar(&skillAddExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /... dir/file, or http(s)://.../skill.md)")
 	skillAddCmd.Flags().StringVar(&skillAddVersion, "version", "", "explicit version label (overrides SKILL.md frontmatter)")
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
-	_ = skillAddCmd.MarkFlagRequired("source")
+	skillAddCmd.MarkFlagsOneRequired("source", "upstream")
 
 	skillEditCmd.Flags().StringVar(&skillEditGroup, "group", "", "move skill to another group")
 	skillEditCmd.Flags().StringVar(&skillEditDescription, "description", "", "update description")
@@ -910,6 +944,7 @@ func init() {
 	skillEditCmd.Flags().StringArrayVar(&skillEditTargets, "target", nil, "agents, claude, all, or inherit")
 	skillEditCmd.Flags().StringVar(&skillEditExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (empty/clear to remove)")
 	skillEditCmd.Flags().StringVar(&skillEditExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "upstream source (~/... or /... path, http(s) URL, or empty/clear to unbind)")
 
 	skillListCmd.Flags().StringVar(&skillListGroup, "group", "", "filter by group")
 	skillListCmd.Flags().BoolVar(&skillListDefaultOnly, "default", false, "only list skills with effective default_install=true")

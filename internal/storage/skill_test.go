@@ -600,3 +600,78 @@ func TestSkillVersionSaveLoadDeleteAndRekeyDoctor(t *testing.T) {
 		t.Fatal("deleted version snapshot should not load")
 	}
 }
+
+func TestSkillUpstreamValidationAndIndexNormalization(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"  ", ""},
+		{"~/code/repos/transit/.agents/skills/transit", "~/code/repos/transit/.agents/skills/transit"},
+		{"~/code/repos//vanta/server/app/skill.md", "~/code/repos/vanta/server/app/skill.md"},
+		{"/opt/skills/demo/", "/opt/skills/demo"},
+		{"https://vanta.lan/skill.md", "https://vanta.lan/skill.md"},
+		{"HTTPS://Example.COM/skill.md?raw=1", "https://Example.COM/skill.md?raw=1"},
+		{"http://127.0.0.1:8080/skill.md", "http://127.0.0.1:8080/skill.md"},
+	}
+	for _, tc := range validCases {
+		got, err := ValidateSkillUpstream(tc.in)
+		if err != nil {
+			t.Errorf("ValidateSkillUpstream(%q) unexpected err: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ValidateSkillUpstream(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"relative/path",
+		"./skill",
+		"~/code/../etc/passwd",
+		"~",
+		"/",
+		"file:///etc/passwd",
+		"ftp://example.com/skill.md",
+		"https://user:pass@vanta.lan/skill.md",
+		"https://token@vanta.lan/skill.md",
+		"https:///no-host",
+		"https://vanta.lan/skill.md\n",
+		"~/" + strings.Repeat("a", MaxSkillUpstreamLen),
+	}
+	for _, raw := range invalidCases {
+		if _, err := ValidateSkillUpstream(raw); err == nil {
+			t.Errorf("ValidateSkillUpstream(%q) should fail", raw)
+		}
+	}
+
+	mgr, _ := setupTestManager(t)
+	now := time.Now()
+	idx := NewSkillIndex()
+	idx.Skills["vanta"] = SkillEntry{
+		ID:        "vanta",
+		Upstream:  "https://vanta.lan/skill.md",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := mgr.SaveSkillIndex(idx); err != nil {
+		t.Fatalf("SaveSkillIndex with upstream: %v", err)
+	}
+	loaded, err := mgr.LoadSkillIndex()
+	if err != nil {
+		t.Fatalf("LoadSkillIndex: %v", err)
+	}
+	if loaded.Skills["vanta"].Upstream != "https://vanta.lan/skill.md" {
+		t.Fatalf("loaded upstream = %q", loaded.Skills["vanta"].Upstream)
+	}
+
+	bad := NewSkillIndex()
+	bad.Skills["bad"] = SkillEntry{
+		ID:       "bad",
+		Upstream: "https://user:secret@vanta.lan/skill.md",
+	}
+	if err := mgr.SaveSkillIndex(bad); err == nil {
+		t.Fatal("SaveSkillIndex should reject upstream with userinfo")
+	}
+}

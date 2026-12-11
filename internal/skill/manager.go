@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -62,6 +63,9 @@ type AddOptions struct {
 	Targets        []string
 	ExtraInfo      string
 	ExtraInfoSet   bool   // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
+	Upstream       string // 上游源：本地路径（~/... 或绝对路径，目录或单文件）或 http(s) URL
+	UpstreamSet    bool   // Force 替换时：false 且 Upstream=="" 则保留原上游源；true 则按 Upstream 覆盖（可清空）
+	Fetch          FetchOptions
 	Version        string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
 	Note           string // 本次版本发布说明
 	// Force 允许替换已存在的同 id skill 或同版本号快照（CreatedAt 与未传入的元数据保留）。
@@ -83,6 +87,8 @@ type EditOptions struct {
 	Targets           []string // TargetsSet=true 且为空表示清除回继承
 	ExtraInfoSet      bool
 	ExtraInfo         string // ExtraInfoSet=true 且为空串表示清空扩展信息
+	UpstreamSet       bool
+	Upstream          string // UpstreamSet=true 且为空串表示清空上游源
 }
 
 // GroupOptions 是 AddGroup 的参数。
@@ -169,6 +175,15 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 	}
 	opts.ExtraInfo = extraInfo
 
+	upstream, err := ValidateUpstreamAccess(opts.Upstream)
+	if err != nil {
+		return nil, err
+	}
+	opts.Upstream = upstream
+	if upstream != "" {
+		opts.UpstreamSet = true
+	}
+
 	note, err := storage.ValidateSkillVersionNote(opts.Note)
 	if err != nil {
 		return nil, err
@@ -191,24 +206,40 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 	}
 
 	// 先在锁外打包校验：失败不占锁，也不碰 vault。
-	archive, err := Pack(opts.SourceDir)
-	if err != nil {
-		return nil, err
-	}
-	parsed, err := Validate(archive, opts.ID)
-	if err != nil {
-		return nil, err
-	}
-	fmVer := ParseVersion(parsed.SkillMD)
-	if opts.Version == "" && fmVer != "" {
-		normVer, err := storage.ValidateSkillVersion(fmVer)
+	var (
+		archive []byte
+		fmVer   string
+	)
+	switch {
+	case opts.SourceDir != "":
+		archive, err = PackPath(opts.SourceDir)
 		if err != nil {
-			return nil, fmt.Errorf("SKILL.md frontmatter version: %w", err)
+			return nil, err
 		}
-		if len(opts.ID)+1+len(normVer) > storage.MaxSkillStorageKeyLen {
-			return nil, fmt.Errorf("skill version storage key %q exceeds %d bytes", storage.SkillVersionStorageKey(opts.ID, normVer), storage.MaxSkillStorageKeyLen)
+		parsed, err := Validate(archive, opts.ID)
+		if err != nil {
+			return nil, err
 		}
-		fmVer = normVer
+		fmVer = ParseVersion(parsed.SkillMD)
+		if opts.Version == "" && fmVer != "" {
+			normVer, err := storage.ValidateSkillVersion(fmVer)
+			if err != nil {
+				return nil, fmt.Errorf("SKILL.md frontmatter version: %w", err)
+			}
+			if len(opts.ID)+1+len(normVer) > storage.MaxSkillStorageKeyLen {
+				return nil, fmt.Errorf("skill version storage key %q exceeds %d bytes", storage.SkillVersionStorageKey(opts.ID, normVer), storage.MaxSkillStorageKeyLen)
+			}
+			fmVer = normVer
+		}
+	case opts.Upstream != "":
+		fetched, err := FetchUpstream(context.Background(), opts.Upstream, opts.ID, opts.Fetch)
+		if err != nil {
+			return nil, err
+		}
+		archive = fetched.Archive
+		fmVer = fetched.Version
+	default:
+		return nil, fmt.Errorf("either --source or --upstream is required")
 	}
 
 	var result *storage.SkillEntry
@@ -312,6 +343,7 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 	installPath := opts.InstallPath
 	targets := opts.Targets
 	extraInfo := opts.ExtraInfo
+	upstream := opts.Upstream
 
 	if exists {
 		if !opts.DescriptionSet && opts.Description == "" {
@@ -331,6 +363,9 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		}
 		if !opts.ExtraInfoSet && opts.ExtraInfo == "" {
 			extraInfo = existing.ExtraInfo
+		}
+		if !opts.UpstreamSet && opts.Upstream == "" {
+			upstream = existing.Upstream
 		}
 	}
 	if installScope == storage.SkillScopeGlobal && installPath != "" {
@@ -429,6 +464,7 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		InstallPath:    installPath,
 		Targets:        targets,
 		ExtraInfo:      extraInfo,
+		Upstream:       upstream,
 		CurrentVersion: targetVer,
 		Versions:       versions,
 		EncryptedFile:  storage.SkillEncryptedFile(group, opts.ID),
@@ -513,6 +549,14 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		}
 		newExtra = ex
 	}
+	var newUpstream string
+	if opts.UpstreamSet {
+		up, err := ValidateUpstreamAccess(opts.Upstream)
+		if err != nil {
+			return nil, err
+		}
+		newUpstream = up
+	}
 
 	var result *storage.SkillEntry
 	err := m.mutate(func(locked *Manager) error {
@@ -556,6 +600,9 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		}
 		if opts.ExtraInfoSet {
 			updated.ExtraInfo = newExtra
+		}
+		if opts.UpstreamSet {
+			updated.Upstream = newUpstream
 		}
 		if updated.InstallScope == storage.SkillScopeGlobal && updated.InstallPath != "" {
 			return fmt.Errorf("install_path cannot be set when install_scope is global")

@@ -45,7 +45,9 @@ type Managers struct {
 	SkillHome string
 	// SkillProject 是 project scope 的 base；空时回退 os.Getwd()。
 	SkillProject string
-	MCP          *mcp.Manager
+	// SkillFetch 控制 skill upstream 拉取的运行时覆盖（测试可注入 HTTPClient / HomeDir）。
+	SkillFetch skill.FetchOptions
+	MCP        *mcp.Manager
 	// Ledger 为 nil 时不注册 Ledger Tab。
 	Ledger *ledger.Manager
 	// Tree 为 nil 时不注册 Tree Tab。

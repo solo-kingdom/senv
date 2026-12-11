@@ -355,3 +355,97 @@ func TestSkillTabVersioningOverlayAndPinnedApply(t *testing.T) {
 		t.Fatalf("versions after delete = (%+v, %q, %v)", vers, cur, err)
 	}
 }
+
+func TestSkillTabUpstreamEditCheckAndPull(t *testing.T) {
+	tab, _ := newSkillTestTab(t)
+	upDir := writeSkillDir(t, "up-skill")
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{
+		ID:          "up-skill",
+		SourceDir:   upDir,
+		Description: "initial",
+		ExtraInfo:   "private extra",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tab = loadSkillTab(t, tab)
+
+	// 1. 按 e 打开编辑表单并提交绑定 upstream
+	tab = skillKey(t, tab, "e")
+	if tab.form == nil {
+		t.Fatal("expected edit form on 'e'")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"group":       "default",
+			"description": "updated desc",
+			"upstream":    upDir,
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	if len(tab.entries) != 1 || tab.entries[0].Upstream != filepath.ToSlash(filepath.Clean(upDir)) {
+		t.Fatalf("expected bound upstream, got %+v", tab.entries)
+	}
+
+	// 详情页展示 upstream
+	tab = skillKey(t, tab, "enter")
+	if tab.detail == nil || !strings.Contains(tab.View(), "upstream:") {
+		t.Fatalf("detail view missing upstream:\n%s", tab.View())
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		return c
+	}()).(*skillTab)
+	if tab.detail != nil {
+		t.Fatal("detail overlay should close on esc")
+	}
+
+	// 2. 按 c 检查上游（当前 up-to-date）
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		return c
+	}()).(*skillTab)
+	if st := tab.upstreamStatus["up-skill"]; st == nil || st.Status != skill.UpstreamUpToDate {
+		t.Fatalf("expected up-to-date status, got %+v", st)
+	}
+
+	// 3. 修改上游内容，按 C 全量检查 -> outdated，列表展示 ↑v2 徽章
+	if err := os.WriteFile(filepath.Join(upDir, "SKILL.md"), []byte("---\nname: up-skill\ndescription: test skill\n---\n\n# changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("C")})
+		return c
+	}()).(*skillTab)
+	if st := tab.upstreamStatus["up-skill"]; st == nil || st.Status != skill.UpstreamOutdated {
+		t.Fatalf("expected outdated status, got %+v", st)
+	}
+	if !strings.Contains(tab.View(), "[↑v2]") {
+		t.Fatalf("expected outdated badge in view:\n%s", tab.View())
+	}
+
+	// 4. 按 p 打开 pull 确认计划并按 y 执行
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+		return c
+	}()).(*skillTab)
+	if tab.mode != skillModePullPlan || tab.pullPlan == nil {
+		t.Fatalf("expected pull plan modal, mode=%v plan=%+v", tab.mode, tab.pullPlan)
+	}
+	if !strings.Contains(tab.View(), "pull upstream · up-skill") || !strings.Contains(tab.View(), "v1 -> v2") {
+		t.Fatalf("unexpected pull plan view:\n%s", tab.View())
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	entry, err := tab.mgr.Skill.Get("up-skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.CurrentVersion != "v2" || entry.ExtraInfo != "private extra" || entry.Upstream == "" {
+		t.Fatalf("unexpected entry after TUI pull: %+v", entry)
+	}
+}

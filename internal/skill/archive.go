@@ -225,6 +225,89 @@ func Pack(srcDir string) ([]byte, error) {
 	return gzBuf.Bytes(), nil
 }
 
+// PackSingleSkillMD 将单个 SKILL.md 字节内容打成确定性 ustar tar.gz（仅含根下 SKILL.md，0644）。
+func PackSingleSkillMD(content []byte) ([]byte, error) {
+	if len(content) > MaxUncompressedArchiveBytes {
+		return nil, errUncompressedTooLarge(int64(len(content)))
+	}
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	if err := writeHeader(tw, &tar.Header{
+		Typeflag: tar.TypeReg,
+		Name:     SkillFileName,
+		Mode:     0o644,
+		Size:     int64(len(content)),
+		ModTime:  time.Unix(0, 0),
+		Format:   tar.FormatUSTAR,
+	}, SkillFileName); err != nil {
+		return nil, err
+	}
+	if _, err := tw.Write(content); err != nil {
+		return nil, fmt.Errorf("archive %q: %w", SkillFileName, err)
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if tarBuf.Len() > MaxUncompressedArchiveBytes {
+		return nil, errUncompressedTooLarge(int64(tarBuf.Len()))
+	}
+
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, fmt.Errorf("create gzip writer: %w", err)
+	}
+	gw.ModTime = time.Time{}
+	gw.OS = 255
+	if _, err := gw.Write(tarBuf.Bytes()); err != nil {
+		return nil, fmt.Errorf("compress skill archive: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize compressed skill archive: %w", err)
+	}
+	if gzBuf.Len() > MaxArchiveBytes {
+		return nil, errTooLarge(int64(gzBuf.Len()))
+	}
+	if _, err := Inspect(gzBuf.Bytes()); err != nil {
+		return nil, err
+	}
+	return gzBuf.Bytes(), nil
+}
+
+// PackPath 把本地目录（走 Pack）或单个 Markdown 文件（走 PackSingleSkillMD）打包为确定性 tar.gz。
+func PackPath(srcPath string) ([]byte, error) {
+	resolved, err := filepath.EvalSymlinks(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source path: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("stat source path: %w", err)
+	}
+	if info.IsDir() {
+		return Pack(resolved)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("source %q is neither a directory nor a regular file", srcPath)
+	}
+	if info.Size() > MaxUncompressedArchiveBytes {
+		return nil, errUncompressedTooLarge(info.Size())
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("open source file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, MaxUncompressedArchiveBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read source file: %w", err)
+	}
+	if len(data) > MaxUncompressedArchiveBytes {
+		return nil, errUncompressedTooLarge(int64(len(data)))
+	}
+	return PackSingleSkillMD(data)
+}
+
 func writeHeader(tw *tar.Writer, hdr *tar.Header, name string) error {
 	if err := tw.WriteHeader(hdr); err != nil {
 		return fmt.Errorf("cannot store %q in ustar archive (non-ASCII or too-long path?): %w", name, err)

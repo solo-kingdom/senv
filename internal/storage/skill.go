@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,6 +38,8 @@ const (
 	MaxSkillStorageKeyLen = 200
 	// MaxSkillVersionNoteBytes 是版本说明的最大字节数。
 	MaxSkillVersionNoteBytes = 1024
+	// MaxSkillUpstreamLen 是上游源地址的最大字节数。
+	MaxSkillUpstreamLen = 1024
 
 	// SkillScopeGlobal / SkillScopeProject 是 skill 安装作用域枚举。
 	SkillScopeGlobal  = "global"
@@ -80,6 +83,7 @@ type SkillEntry struct {
 	InstallPath    string         `json:"install_path,omitempty"`    // "" = 继承组（仅 project 生效）
 	Targets        []string       `json:"targets,omitempty"`         // 空 = 继承组，最终兜底全部
 	ExtraInfo      string         `json:"extra_info,omitempty"`      // apply 时追加到 SKILL.md 末尾的实例扩展信息（Markdown，勿放明文密钥）
+	Upstream       string         `json:"upstream,omitempty"`        // 上游源：本地路径（~/... 或绝对路径，目录或单文件）或 http(s) URL
 	CurrentVersion string         `json:"current_version,omitempty"` // 当前活跃版本号（存量未版本化条目为空）
 	Versions       []SkillVersion `json:"versions,omitempty"`        // 按创建时间升序记录的版本快照
 	EncryptedFile  string         `json:"encrypted_file"`            // 相对数据目录：skills/<group>/<id>.enc
@@ -317,6 +321,48 @@ func ValidateSkillExtraInfo(raw string) (string, error) {
 	return trimmed, nil
 }
 
+// ValidateSkillUpstream 校验并归一 skill 上游源地址（空值表示未绑定）。
+// 仅做静态语法与安全校验（不依赖本机环境变量），保证跨机同步后索引始终可读：
+//   - HTTP(S) URL：须包含 host，拒绝 userinfo（防凭据落入可同步索引）；
+//   - 本地路径：须为 ~/... 或绝对路径（目录或单文件），拒绝 '..' 穿越段、裸 '~' 或 '/'。
+func ValidateSkillUpstream(raw string) (string, error) {
+	p := strings.Trim(raw, " \t")
+	if p == "" {
+		return "", nil
+	}
+	if len(p) > MaxSkillUpstreamLen {
+		return "", fmt.Errorf("skill upstream is %d bytes, exceeds the %d byte limit", len(p), MaxSkillUpstreamLen)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid skill upstream %q: contains control characters", raw)
+		}
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		u, err := url.Parse(p)
+		if err != nil || u.Host == "" || u.Hostname() == "" {
+			return "", fmt.Errorf("invalid skill upstream URL %q: must be http(s)://host/path", raw)
+		}
+		if u.User != nil {
+			return "", fmt.Errorf("invalid skill upstream URL %q: embedded credentials (userinfo) are not allowed", raw)
+		}
+		u.Scheme = strings.ToLower(u.Scheme)
+		return u.String(), nil
+	}
+	if strings.Contains(p, "://") {
+		return "", fmt.Errorf("invalid skill upstream %q: only http(s) URLs or local paths (~/... or /...) are supported", raw)
+	}
+	norm, err := ValidateSkillInstallPath(p)
+	if err != nil {
+		return "", fmt.Errorf("invalid skill upstream %q: must be an http(s) URL, absolute path, or start with ~/", raw)
+	}
+	if norm == "~" || norm == "/" {
+		return "", fmt.Errorf("invalid skill upstream %q: cannot point to root or home directory", raw)
+	}
+	return norm, nil
+}
+
 // ValidateSkillInstallScope 校验并归一安装作用域（空值表示继承）。
 func ValidateSkillInstallScope(scope string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(scope))
@@ -471,6 +517,10 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", mapID, err)
 		}
+		upstream, err := ValidateSkillUpstream(entry.Upstream)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: %w", mapID, err)
+		}
 		if err := normalizeSkillVersions(mapID, &entry); err != nil {
 			return nil, err
 		}
@@ -485,6 +535,7 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		entry.InstallPath = installPath
 		entry.Targets = targets
 		entry.ExtraInfo = extraInfo
+		entry.Upstream = upstream
 		normalized.Skills[mapID] = entry
 	}
 	return normalized, nil
