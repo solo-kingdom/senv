@@ -316,7 +316,40 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func nextAutoVersion(existing []storage.SkillVersion) string {
+// parseSemver 解析标准三段语义化版本号（X.Y.Z 或 vX.Y.Z，不含 pre-release/build 后缀）。
+func parseSemver(ver string) (prefix string, major, minor, patch int, ok bool) {
+	s := ver
+	if strings.HasPrefix(s, "v") {
+		prefix = "v"
+		s = s[1:]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return "", 0, 0, 0, false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return "", 0, 0, 0, false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return "", 0, 0, 0, false
+			}
+		}
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return "", 0, 0, 0, false
+	}
+	return prefix, maj, min, pat, true
+}
+
+// nextAutoVersion 分配下一个不冲突的自动版本号：
+//   - 若当前活跃版本（或最新历史版本）为标准三段 semver（X.Y.Z / vX.Y.Z），沿用前缀并递增 patch 位；
+//   - 否则沿用 v1 -> v2 -> ... 序列。
+func nextAutoVersion(existing []storage.SkillVersion, current string) string {
 	used := make(map[string]bool, len(existing))
 	maxN := 0
 	for _, v := range existing {
@@ -324,6 +357,24 @@ func nextAutoVersion(existing []storage.SkillVersion) string {
 		if len(v.Version) >= 2 && v.Version[0] == 'v' {
 			if n, err := strconv.Atoi(v.Version[1:]); err == nil && n > maxN {
 				maxN = n
+			}
+		}
+	}
+	base := current
+	if base == "" && len(existing) > 0 {
+		base = existing[len(existing)-1].Version
+	}
+	if prefix, maj, min, pat, ok := parseSemver(base); ok {
+		maxPatch := pat
+		for _, v := range existing {
+			if p2, maj2, min2, pat2, ok2 := parseSemver(v.Version); ok2 && p2 == prefix && maj2 == maj && min2 == min && pat2 > maxPatch {
+				maxPatch = pat2
+			}
+		}
+		for p := maxPatch + 1; ; p++ {
+			cand := fmt.Sprintf("%s%d.%d.%d", prefix, maj, min, p)
+			if !used[cand] {
+				return cand
 			}
 		}
 	}
@@ -387,7 +438,7 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 			if curMeta, ok := existing.FindVersion(existing.CurrentVersion); ok && curMeta.SHA256 == archiveHash && opts.Note == "" {
 				targetVer = existing.CurrentVersion
 			} else {
-				targetVer = nextAutoVersion(existing.Versions)
+				targetVer = nextAutoVersion(existing.Versions, existing.CurrentVersion)
 			}
 		} else {
 			targetVer = "v1"

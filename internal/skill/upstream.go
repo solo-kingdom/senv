@@ -490,7 +490,7 @@ func resolvePullVersion(existing storage.SkillEntry, upstreamVer, explicitVer st
 			}
 		}
 	}
-	return nextAutoVersion(existing.Versions), nil
+	return nextAutoVersion(existing.Versions, existing.CurrentVersion), nil
 }
 
 func filterSkillUpstreams(all []storage.SkillUpstream, names []string) ([]storage.SkillUpstream, error) {

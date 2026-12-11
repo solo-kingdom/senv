@@ -381,6 +381,33 @@ func TestManagerEditMetadataAndMoveGroup(t *testing.T) {
 	}
 }
 
+func TestNextAutoVersionSemverAndVSeq(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing []string
+		current  string
+		want     string
+	}{
+		{"empty", nil, "", "v1"},
+		{"vseq", []string{"v1", "v2"}, "v2", "v3"},
+		{"semver plain", []string{"1.0.0", "1.12.0"}, "1.12.0", "1.12.1"},
+		{"semver v-prefix", []string{"v1.2.3"}, "v1.2.3", "v1.2.4"},
+		{"semver skips existing patch", []string{"1.2.0", "1.2.1"}, "1.2.0", "1.2.2"},
+		{"semver after legacy v1", []string{"v1", "1.1.0"}, "1.1.0", "1.1.1"},
+		{"fallback to vseq when current is v1", []string{"v1", "1.1.0"}, "v1", "v2"},
+		{"prerelease falls back to vseq", []string{"1.2.0-rc1"}, "1.2.0-rc1", "v1"},
+	}
+	for _, tc := range cases {
+		vers := make([]storage.SkillVersion, len(tc.existing))
+		for i, v := range tc.existing {
+			vers[i] = storage.SkillVersion{Version: v}
+		}
+		if got := nextAutoVersion(vers, tc.current); got != tc.want {
+			t.Errorf("%s: nextAutoVersion(%v, %q) = %q, want %q", tc.name, tc.existing, tc.current, got, tc.want)
+		}
+	}
+}
+
 func TestManagerVersioningLifecycle(t *testing.T) {
 	mgr, store := newTestManager(t)
 
@@ -412,7 +439,7 @@ func TestManagerVersioningLifecycle(t *testing.T) {
 		t.Fatal("duplicate explicit version without --force must fail")
 	}
 
-	// 3. --force 同内容无 --note 不递增版本号；新内容自动递增 v2
+	// 3. --force 同内容无 --note 不递增版本号；新内容沿用 semver 当前版递增 patch -> 1.1.1
 	sameForce, err := mgr.Add(AddOptions{
 		ID:        "alpha",
 		SourceDir: skillSource(t, "alpha", map[string]string{"extra.txt": "v2"}),
@@ -426,13 +453,13 @@ func TestManagerVersioningLifecycle(t *testing.T) {
 		SourceDir: skillSource(t, "alpha", map[string]string{"extra.txt": "v3"}),
 		Force:     true,
 	})
-	if err != nil || autoInc.CurrentVersion != "v2" || len(autoInc.Versions) != 3 {
+	if err != nil || autoInc.CurrentVersion != "1.1.1" || len(autoInc.Versions) != 3 {
 		t.Fatalf("auto increment = %+v, err=%v", autoInc, err)
 	}
 
 	// 4. ShowVersion / ArchiveVersion / ListVersions
 	vers, cur, err := mgr.ListVersions("alpha")
-	if err != nil || cur != "v2" || len(vers) != 3 {
+	if err != nil || cur != "1.1.1" || len(vers) != 3 {
 		t.Fatalf("ListVersions = (%+v, %q, %v)", vers, cur, err)
 	}
 	detailV1, err := mgr.ShowVersion("alpha", "v1")
@@ -464,18 +491,18 @@ func TestManagerVersioningLifecycle(t *testing.T) {
 	if _, err := mgr.Edit(EditOptions{ID: "alpha", Group: &opsGroup}); err != nil {
 		t.Fatalf("Edit group: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(store.GetDataPath(), "skills", "default", "alpha@v2.enc")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.GetDataPath(), "skills", "default", "alpha@1.1.1.enc")); !os.IsNotExist(err) {
 		t.Fatalf("old group version ciphertext must be removed: %v", err)
 	}
-	if _, err := mgr.UseVersion("alpha", "v2"); err != nil {
-		t.Fatalf("UseVersion(v2) after group move: %v", err)
+	if _, err := mgr.UseVersion("alpha", "1.1.1"); err != nil {
+		t.Fatalf("UseVersion(1.1.1) after group move: %v", err)
 	}
 
 	// 7. Remove 清理全部版本密文
 	if err := mgr.Remove("alpha"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	for _, f := range []string{"alpha.enc", "alpha@v1.enc", "alpha@v2.enc"} {
+	for _, f := range []string{"alpha.enc", "alpha@v1.enc", "alpha@1.1.1.enc"} {
 		if _, err := os.Stat(filepath.Join(store.GetDataPath(), "skills", "ops", f)); !os.IsNotExist(err) {
 			t.Fatalf("%s still exists after Remove: %v", f, err)
 		}

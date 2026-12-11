@@ -76,7 +76,7 @@ func (m *Manager) RebaseVersion(id string, remoteEntry storage.SkillEntry, colli
 			mergedVersions = append(mergedVersions, lv)
 		}
 
-		newVer := nextAutoVersion(mergedVersions)
+		newVer := nextAutoVersion(mergedVersions, collisionVer)
 		localVerMeta.Version = newVer
 		if localVerMeta.SHA256 == "" {
 			localVerMeta.SHA256 = sha256Hex(localArchive)
