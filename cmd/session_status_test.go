@@ -211,3 +211,41 @@ func TestSessionRefreshNoMutation(t *testing.T) {
 		t.Fatal("refresh must not rewrite the cached key")
 	}
 }
+
+func TestSessionStatusNoSessionRuntimeHint(t *testing.T) {
+	isolateSessionCache(t)
+	cfg, data := newInitializedProject(t, t.TempDir(), "correct-secret")
+	useProjectPaths(t, cfg, data)
+
+	origHint := noSessionRuntimeHint
+	t.Cleanup(func() { noSessionRuntimeHint = origHint })
+
+	t.Run("no hint when empty", func(t *testing.T) {
+		noSessionRuntimeHint = func() string { return "" }
+		out := captureStdout(t, func() {
+			if err := sessionStatusCmd.RunE(sessionStatusCmd, nil); err != nil {
+				t.Errorf("session status: %v", err)
+			}
+		})
+		if !strings.Contains(out, "Session: No active session") {
+			t.Fatalf("unexpected output: %q", out)
+		}
+		if strings.Contains(out, "Hint:") {
+			t.Fatalf("unexpected Hint line in output: %q", out)
+		}
+	})
+
+	t.Run("prints hint when non-empty", func(t *testing.T) {
+		noSessionRuntimeHint = func() string {
+			return "XDG_RUNTIME_DIR is unset and /run/user/1000 is unavailable; checked fallback runtime dir ($TMPDIR)."
+		}
+		out := captureStdout(t, func() {
+			if err := sessionStatusCmd.RunE(sessionStatusCmd, nil); err != nil {
+				t.Errorf("session status: %v", err)
+			}
+		})
+		if !strings.Contains(out, "Session: No active session") || !strings.Contains(out, "Hint: XDG_RUNTIME_DIR is unset") {
+			t.Fatalf("expected Hint line in output, got: %q", out)
+		}
+	})
+}

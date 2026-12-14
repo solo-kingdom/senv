@@ -83,6 +83,13 @@ func removeLegacyPersistentCache() {
 // fallback directory names. Tests may inject failures; production never does.
 var randRead = rand.Read
 
+// defaultLinuxRuntimeDir returns systemd's standard per-user runtime directory
+// on Linux. Tests may replace it to keep fallback tests hermetic and to test
+// default-runtime probing without touching /run/user/<uid>.
+var defaultLinuxRuntimeDir = func() string {
+	return fmt.Sprintf("/run/user/%d", os.Getuid())
+}
+
 func randomHex(byteCount int, purpose string) (string, error) {
 	value := make([]byte, byteCount)
 	n, err := randRead(value)
@@ -182,8 +189,47 @@ func validateRuntimeRoot(path string) (string, error) {
 	return resolved, root.Close()
 }
 
-func xdgCacheLocation(slot string, create bool) (cacheLocation, error) {
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+func probeDefaultLinuxRuntimeDir(candidate string) string {
+	if candidate == "" {
+		return ""
+	}
+	info, err := os.Lstat(candidate)
+	if err != nil || !fallbackDirectoryOwnedAndPrivate(info) {
+		return ""
+	}
+	if _, err := validateRuntimeRoot(candidate); err != nil {
+		return ""
+	}
+	return candidate
+}
+
+func effectiveRuntimeDir() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return dir
+	}
+	if sessionHostOS != "linux" {
+		return ""
+	}
+	return probeDefaultLinuxRuntimeDir(defaultLinuxRuntimeDir())
+}
+
+// NoSessionRuntimeHint returns a short diagnostic hint when Linux fell back
+// from an unset XDG_RUNTIME_DIR because the default /run/user/<uid> directory
+// was unavailable (for example, inside a mount-isolated sandbox). It returns
+// "" whenever XDG_RUNTIME_DIR is set, default /run/user/<uid> is active, or
+// the host OS is not Linux.
+func NoSessionRuntimeHint() string {
+	if os.Getenv("XDG_RUNTIME_DIR") != "" || sessionHostOS != "linux" {
+		return ""
+	}
+	candidate := defaultLinuxRuntimeDir()
+	if candidate == "" || probeDefaultLinuxRuntimeDir(candidate) != "" {
+		return ""
+	}
+	return fmt.Sprintf("XDG_RUNTIME_DIR is unset and %s is unavailable; checked fallback runtime dir ($TMPDIR). If a session is active on the host, check process/sandbox isolation.", candidate)
+}
+
+func xdgCacheLocation(runtimeDir, slot string, create bool) (cacheLocation, error) {
 	runtimeRoot, err := validateRuntimeRoot(runtimeDir)
 	if err != nil {
 		return cacheLocation{}, err
@@ -334,9 +380,9 @@ func newFallbackLocation(slot string) (cacheLocation, error) {
 	return cacheLocation{root: tempRoot, segments: []string{name, cacheFileName(slot)}, fallback: name}, nil
 }
 
-func locationsForRead(slot string) ([]cacheLocation, error) {
-	if os.Getenv("XDG_RUNTIME_DIR") != "" {
-		location, err := xdgCacheLocation(slot, false)
+func locationsForRead(runtimeDir, slot string) ([]cacheLocation, error) {
+	if runtimeDir != "" {
+		location, err := xdgCacheLocation(runtimeDir, slot, false)
 		if err != nil {
 			return nil, err
 		}
@@ -345,9 +391,9 @@ func locationsForRead(slot string) ([]cacheLocation, error) {
 	return discoverFallbackLocations(slot)
 }
 
-func locationForWrite(slot string) (cacheLocation, error) {
-	if os.Getenv("XDG_RUNTIME_DIR") != "" {
-		return xdgCacheLocation(slot, true)
+func locationForWrite(runtimeDir, slot string) (cacheLocation, error) {
+	if runtimeDir != "" {
+		return xdgCacheLocation(runtimeDir, slot, true)
 	}
 	return newFallbackLocation(slot)
 }
@@ -377,17 +423,18 @@ func saveTmpfsCache(slot string, cache *SessionCache) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal cache: %w", err)
 	}
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
 		return withFallbackLifecycleLock(tempRoot, func() error {
-			return saveCacheAt(data, slot, true)
+			return saveCacheAt(runtimeDir, data, slot, true)
 		})
 	}
-	return saveCacheAt(data, slot, false)
+	return saveCacheAt(runtimeDir, data, slot, false)
 }
 
-func saveCacheAt(data []byte, slot string, fallback bool) error {
-	location, err := locationForWrite(slot)
+func saveCacheAt(runtimeDir string, data []byte, slot string, fallback bool) error {
+	location, err := locationForWrite(runtimeDir, slot)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secure session runtime: %w", err)
 	}
@@ -415,21 +462,22 @@ func saveCacheAt(data []byte, slot string, fallback bool) error {
 }
 
 func loadTmpfsCache(slot string) (*SessionCache, error) {
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
 		var cache *SessionCache
 		err := withFallbackLifecycleLock(tempRoot, func() error {
 			var err error
-			cache, err = loadCacheAt(slot)
+			cache, err = loadCacheAt(runtimeDir, slot)
 			return err
 		})
 		return cache, err
 	}
-	return loadCacheAt(slot)
+	return loadCacheAt(runtimeDir, slot)
 }
 
-func loadCacheAt(slot string) (*SessionCache, error) {
-	locations, err := locationsForRead(slot)
+func loadCacheAt(runtimeDir, slot string) (*SessionCache, error) {
+	locations, err := locationsForRead(runtimeDir, slot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve secure session runtime: %w", err)
 	}
@@ -452,7 +500,8 @@ func loadCacheAt(slot string) (*SessionCache, error) {
 
 // loadLegacyTmpfsCache reads a pre-slot single cache, if any.
 func loadLegacyTmpfsCache() (*SessionCache, error) {
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
 		var cache *SessionCache
 		err := withFallbackLifecycleLock(tempRoot, func() error {
@@ -477,7 +526,7 @@ func loadLegacyTmpfsCache() (*SessionCache, error) {
 		})
 		return cache, err
 	}
-	runtimeRoot, err := validateRuntimeRoot(os.Getenv("XDG_RUNTIME_DIR"))
+	runtimeRoot, err := validateRuntimeRoot(runtimeDir)
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +542,8 @@ func loadLegacyTmpfsCache() (*SessionCache, error) {
 
 func clearLegacyTmpfsCache() error {
 	var errs []error
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
 		err := withFallbackLifecycleLock(tempRoot, func() error {
 			locations, derr := discoverLegacyFallbackLocations()
@@ -507,7 +557,7 @@ func clearLegacyTmpfsCache() error {
 		})
 		return errors.Join(append(errs, err)...)
 	}
-	runtimeRoot, err := validateRuntimeRoot(os.Getenv("XDG_RUNTIME_DIR"))
+	runtimeRoot, err := validateRuntimeRoot(runtimeDir)
 	if err != nil {
 		return err
 	}
@@ -637,8 +687,8 @@ func notifyLegacyCacheOnce() {
 }
 
 func legacyNoticeLocation() (string, []string, bool) {
-	if os.Getenv("XDG_RUNTIME_DIR") != "" {
-		root, err := validateRuntimeRoot(os.Getenv("XDG_RUNTIME_DIR"))
+	if runtimeDir := effectiveRuntimeDir(); runtimeDir != "" {
+		root, err := validateRuntimeRoot(runtimeDir)
 		if err != nil {
 			return "", nil, false
 		}
@@ -690,15 +740,16 @@ func removeLegacyRuntimeCache() {
 }
 
 func clearTmpfsCache(slot string) error {
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
-		return withFallbackLifecycleLock(tempRoot, func() error { return clearCacheAt(slot) })
+		return withFallbackLifecycleLock(tempRoot, func() error { return clearCacheAt(runtimeDir, slot) })
 	}
-	return clearCacheAt(slot)
+	return clearCacheAt(runtimeDir, slot)
 }
 
-func clearCacheAt(slot string) error {
-	locations, err := locationsForRead(slot)
+func clearCacheAt(runtimeDir, slot string) error {
+	locations, err := locationsForRead(runtimeDir, slot)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secure session runtime: %w", err)
 	}
@@ -728,7 +779,8 @@ func clearCacheAt(slot string) error {
 // clearAllTmpfsCaches removes every vault slot plus any legacy single cache.
 func clearAllTmpfsCaches() error {
 	var errs []error
-	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+	runtimeDir := effectiveRuntimeDir()
+	if runtimeDir == "" {
 		tempRoot := os.TempDir()
 		err := withFallbackLifecycleLock(tempRoot, func() error {
 			locations, derr := discoverAllFallbackDirectories()
@@ -744,7 +796,7 @@ func clearAllTmpfsCaches() error {
 			errs = append(errs, err)
 		}
 	} else {
-		runtimeRoot, err := validateRuntimeRoot(os.Getenv("XDG_RUNTIME_DIR"))
+		runtimeRoot, err := validateRuntimeRoot(runtimeDir)
 		if err != nil {
 			errs = append(errs, err)
 		} else if root, oerr := securefs.OpenRoot(runtimeRoot); oerr != nil {

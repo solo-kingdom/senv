@@ -424,3 +424,307 @@ func TestLoadCacheHatchSelectionFlagsWithoutWarning(t *testing.T) {
 		}
 	})
 }
+
+func setSessionHostOSForTest(t *testing.T, goos string) {
+	t.Helper()
+	orig := sessionHostOS
+	sessionHostOS = goos
+	t.Cleanup(func() { sessionHostOS = orig })
+}
+
+func setDefaultLinuxRuntimeDirForTest(t *testing.T, dir string) {
+	t.Helper()
+	orig := defaultLinuxRuntimeDir
+	defaultLinuxRuntimeDir = func() string { return dir }
+	t.Cleanup(func() { defaultLinuxRuntimeDir = orig })
+}
+
+func TestDefaultLinuxRuntimeDirCrossEnvReuse(t *testing.T) {
+	isolateSessionCache(t)
+	setSessionHostOSForTest(t, "linux")
+	setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+
+	defaultDir := filepath.Join(t.TempDir(), "run-user")
+	if err := os.Mkdir(defaultDir, 0o700); err != nil {
+		t.Fatalf("mkdir default runtime: %v", err)
+	}
+	if err := os.Chmod(defaultDir, 0o700); err != nil {
+		t.Fatalf("chmod default runtime: %v", err)
+	}
+	setDefaultLinuxRuntimeDirForTest(t, defaultDir)
+
+	t.Run("start with XDG then reuse renew and clear without XDG", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", defaultDir)
+		_, data, mgr := startSessionForCacheTest(t, "1h")
+
+		fallbackRoot := t.TempDir()
+		t.Setenv("TMPDIR", fallbackRoot)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		cache, err := mgr.LoadCache()
+		if err != nil || cache == nil {
+			t.Fatalf("LoadCache without XDG_RUNTIME_DIR: cache=%v err=%v", cache, err)
+		}
+		if key, err := mgr.GetCachedKey(); err != nil || len(key) == 0 {
+			t.Fatalf("GetCachedKey without XDG_RUNTIME_DIR: err=%v", err)
+		}
+		renewTimeout, _ := ParseTimeout("2h")
+		if err := mgr.RenewSession(renewTimeout); err != nil {
+			t.Fatalf("RenewSession without XDG_RUNTIME_DIR: %v", err)
+		}
+		if entries, err := os.ReadDir(fallbackRoot); err != nil || len(entries) != 0 {
+			t.Fatalf("TMPDIR fallback should stay empty, got entries=%v err=%v", entries, err)
+		}
+		if err := mgr.ClearSession(); err != nil {
+			t.Fatalf("ClearSession without XDG_RUNTIME_DIR: %v", err)
+		}
+		cachePath := filepath.Join(defaultDir, "senv", cacheFileName(vaultSlotFor(data)))
+		if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected cache %q removed, stat err=%v", cachePath, err)
+		}
+	})
+
+	t.Run("start without XDG then read with XDG and clear-all without XDG", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		_, data, mgr := startSessionForCacheTest(t, "restart")
+
+		cachePath := filepath.Join(defaultDir, "senv", cacheFileName(vaultSlotFor(data)))
+		if _, err := os.Stat(cachePath); err != nil {
+			t.Fatalf("expected cache written to default runtime %q: %v", cachePath, err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", defaultDir)
+		if key, err := mgr.GetCachedKey(); err != nil || len(key) == 0 {
+			t.Fatalf("GetCachedKey with XDG_RUNTIME_DIR: err=%v", err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		if err := mgr.ClearAllSessions(); err != nil {
+			t.Fatalf("ClearAllSessions without XDG_RUNTIME_DIR: %v", err)
+		}
+		if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected cache %q cleared by ClearAllSessions, stat err=%v", cachePath, err)
+		}
+	})
+}
+
+func TestDefaultLinuxRuntimeDirSecurityRejectionFallsBackToTempDir(t *testing.T) {
+	t.Run("nonexistent", func(t *testing.T) {
+		isolateSessionCache(t)
+		setSessionHostOSForTest(t, "linux")
+		setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+		fallbackRoot := t.TempDir()
+		t.Setenv("TMPDIR", fallbackRoot)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		setDefaultLinuxRuntimeDirForTest(t, filepath.Join(t.TempDir(), "missing"))
+
+		_, _, mgr := startSessionForCacheTest(t, "restart")
+		if _, err := mgr.GetCachedKey(); err != nil {
+			t.Fatalf("fallback cache unreadable: %v", err)
+		}
+		entries, err := os.ReadDir(fallbackRoot)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected fallback cache in TMPDIR, got entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("non-0700 mode", func(t *testing.T) {
+		isolateSessionCache(t)
+		setSessionHostOSForTest(t, "linux")
+		setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+		badDir := filepath.Join(t.TempDir(), "wide-perms")
+		if err := os.Mkdir(badDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(badDir, 0o755); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		fallbackRoot := t.TempDir()
+		t.Setenv("TMPDIR", fallbackRoot)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		setDefaultLinuxRuntimeDirForTest(t, badDir)
+
+		_, _, mgr := startSessionForCacheTest(t, "restart")
+		if _, err := mgr.GetCachedKey(); err != nil {
+			t.Fatalf("fallback cache unreadable: %v", err)
+		}
+		if entries, err := os.ReadDir(badDir); err != nil || len(entries) != 0 {
+			t.Fatalf("non-0700 default runtime should stay untouched, got entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		isolateSessionCache(t)
+		setSessionHostOSForTest(t, "linux")
+		setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+		realDir := filepath.Join(t.TempDir(), "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		fallbackRoot := t.TempDir()
+		t.Setenv("TMPDIR", fallbackRoot)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		setDefaultLinuxRuntimeDirForTest(t, linkDir)
+
+		_, _, mgr := startSessionForCacheTest(t, "restart")
+		if _, err := mgr.GetCachedKey(); err != nil {
+			t.Fatalf("fallback cache unreadable: %v", err)
+		}
+		if entries, err := os.ReadDir(realDir); err != nil || len(entries) != 0 {
+			t.Fatalf("symlink default runtime should stay untouched, got entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("disk-backed", func(t *testing.T) {
+		isolateSessionCache(t)
+		setSessionHostOSForTest(t, "linux")
+		diskDir := filepath.Join(t.TempDir(), "disk-runtime")
+		if err := os.Mkdir(diskDir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Chmod(diskDir, 0o700); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		resolvedDisk, err := resolveRuntimeRoot(diskDir)
+		if err != nil {
+			t.Fatalf("resolveRuntimeRoot: %v", err)
+		}
+		origProbe := runtimeFilesystemProbe
+		runtimeFilesystemProbe = func(path string) (runtimeFilesystemKind, error) {
+			if path == resolvedDisk {
+				return runtimeFilesystemDisk, nil
+			}
+			return runtimeFilesystemMemory, nil
+		}
+		t.Cleanup(func() { runtimeFilesystemProbe = origProbe })
+
+		fallbackRoot := t.TempDir()
+		t.Setenv("TMPDIR", fallbackRoot)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		setDefaultLinuxRuntimeDirForTest(t, diskDir)
+
+		_, _, mgr := startSessionForCacheTest(t, "restart")
+		if _, err := mgr.GetCachedKey(); err != nil {
+			t.Fatalf("fallback cache unreadable: %v", err)
+		}
+		if entries, err := os.ReadDir(diskDir); err != nil || len(entries) != 0 {
+			t.Fatalf("disk-backed default runtime should stay untouched, got entries=%v err=%v", entries, err)
+		}
+	})
+}
+
+func TestExplicitXDGRuntimeDirStaysFailClosedOverDefault(t *testing.T) {
+	isolateSessionCache(t)
+	setSessionHostOSForTest(t, "linux")
+
+	validDefault := filepath.Join(t.TempDir(), "default-tmpfs")
+	if err := os.Mkdir(validDefault, 0o700); err != nil {
+		t.Fatalf("mkdir default: %v", err)
+	}
+	if err := os.Chmod(validDefault, 0o700); err != nil {
+		t.Fatalf("chmod default: %v", err)
+	}
+	explicitDisk := t.TempDir()
+	resolvedDisk, err := resolveRuntimeRoot(explicitDisk)
+	if err != nil {
+		t.Fatalf("resolveRuntimeRoot: %v", err)
+	}
+	origProbe := runtimeFilesystemProbe
+	runtimeFilesystemProbe = func(path string) (runtimeFilesystemKind, error) {
+		if path == resolvedDisk {
+			return runtimeFilesystemDisk, nil
+		}
+		return runtimeFilesystemMemory, nil
+	}
+	t.Cleanup(func() { runtimeFilesystemProbe = origProbe })
+
+	setDefaultLinuxRuntimeDirForTest(t, validDefault)
+	t.Setenv("XDG_RUNTIME_DIR", explicitDisk)
+
+	cfg, data := setupProject(t, "correct-secret")
+	timeout, _ := ParseTimeout("restart")
+	if err := sessionManagerForTest(t, cfg, data).StartSession("correct-secret", timeout); !errors.Is(err, errUnsafeRuntimeFilesystem) {
+		t.Fatalf("StartSession error = %v, want errUnsafeRuntimeFilesystem", err)
+	}
+	if entries, err := os.ReadDir(validDefault); err != nil || len(entries) != 0 {
+		t.Fatalf("default runtime should not be used when XDG_RUNTIME_DIR is explicit, entries=%v err=%v", entries, err)
+	}
+}
+
+func TestNonLinuxDoesNotProbeDefaultRuntimeDir(t *testing.T) {
+	isolateSessionCache(t)
+	setSessionHostOSForTest(t, "darwin")
+	setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+
+	defaultDir := filepath.Join(t.TempDir(), "run-user")
+	if err := os.Mkdir(defaultDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(defaultDir, 0o700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	fallbackRoot := t.TempDir()
+	t.Setenv("TMPDIR", fallbackRoot)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	setDefaultLinuxRuntimeDirForTest(t, defaultDir)
+
+	_, _, mgr := startSessionForCacheTest(t, "restart")
+	if _, err := mgr.GetCachedKey(); err != nil {
+		t.Fatalf("fallback cache unreadable: %v", err)
+	}
+	if entries, err := os.ReadDir(defaultDir); err != nil || len(entries) != 0 {
+		t.Fatalf("non-Linux should not use defaultLinuxRuntimeDir, entries=%v err=%v", entries, err)
+	}
+}
+
+func TestNoSessionRuntimeHint(t *testing.T) {
+	isolateSessionCache(t)
+	setRuntimeProbe(t, runtimeFilesystemMemory, nil)
+
+	validDir := filepath.Join(t.TempDir(), "valid-run-user")
+	if err := os.Mkdir(validDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(validDir, 0o700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	missingDir := filepath.Join(t.TempDir(), "missing-run-user")
+
+	t.Run("empty when XDG_RUNTIME_DIR is set", func(t *testing.T) {
+		setSessionHostOSForTest(t, "linux")
+		setDefaultLinuxRuntimeDirForTest(t, missingDir)
+		t.Setenv("XDG_RUNTIME_DIR", validDir)
+		if hint := NoSessionRuntimeHint(); hint != "" {
+			t.Fatalf("want empty hint, got %q", hint)
+		}
+	})
+
+	t.Run("empty on non-linux", func(t *testing.T) {
+		setSessionHostOSForTest(t, "darwin")
+		setDefaultLinuxRuntimeDirForTest(t, missingDir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		if hint := NoSessionRuntimeHint(); hint != "" {
+			t.Fatalf("want empty hint on darwin, got %q", hint)
+		}
+	})
+
+	t.Run("empty when default dir is valid", func(t *testing.T) {
+		setSessionHostOSForTest(t, "linux")
+		setDefaultLinuxRuntimeDirForTest(t, validDir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		if hint := NoSessionRuntimeHint(); hint != "" {
+			t.Fatalf("want empty hint when default dir is valid, got %q", hint)
+		}
+	})
+
+	t.Run("non-empty when linux XDG unset and default dir missing", func(t *testing.T) {
+		setSessionHostOSForTest(t, "linux")
+		setDefaultLinuxRuntimeDirForTest(t, missingDir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		hint := NoSessionRuntimeHint()
+		if !strings.Contains(hint, missingDir) || !strings.Contains(hint, "$TMPDIR") {
+			t.Fatalf("unexpected hint: %q", hint)
+		}
+	})
+}

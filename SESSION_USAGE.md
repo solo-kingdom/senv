@@ -289,7 +289,7 @@ ls -la ~/.log/senv/
 ### 缓存文件位置
 
 - **duration / restart**（能证明 tmpfs 时写 runtime；否则 Darwin 默认磁盘逃生舱。槽名是 data path 规范化后的 hash）:
-  - `$XDG_RUNTIME_DIR/senv/session-<uid>-<slot>`（优先，须经确认的 tmpfs/ramfs）
+  - `$XDG_RUNTIME_DIR/senv/session-<uid>-<slot>`（优先，须经确认的 tmpfs/ramfs；Linux 上若 `XDG_RUNTIME_DIR` 未设置，自动探测归属当前用户、`0700` 权限且经确认 tmpfs/ramfs 的 `/run/user/<uid>`）
   - 后备: `$TMPDIR/` 下随机命名的 `senv-<uid>-<slot>-<rand>` 0700 目录（同样须 memory-backed）
 - **磁盘逃生舱** (`--insecure-cache`；stock Darwin 无 tmpfs 时的默认写目标): `${XDG_CACHE_HOME:-~/.cache}/senv/session-<slot>.json`。未加密警告只在写入时输出一次（`session start` 或显式 `--insecure-cache`），后续读取与续期静默
 - 旧版登录钥匙串条目（`senv.session.<uid>` / `senv.v1*`）不再读取或删除；需要时可在钥匙串访问中手动删除

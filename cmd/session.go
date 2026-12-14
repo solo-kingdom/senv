@@ -32,8 +32,10 @@ Security considerations:
     the OS can prove that backing; otherwise Darwin writes the disk escape hatch
     and Linux fails closed unless --insecure-cache is set (interactively,
     'session start' offers that fallback as a y/N prompt when detection fails)
-  - XDG_RUNTIME_DIR is preferred; fallback is allowed only on another
-    verified memory-backed filesystem, in a random 0700 directory
+  - XDG_RUNTIME_DIR is preferred (on Linux, /run/user/<uid> is auto-detected
+    when XDG_RUNTIME_DIR is unset and the directory is owned, 0700, tmpfs);
+    fallback is allowed only on another verified memory-backed filesystem, in
+    a random 0700 directory
   - The disk escape hatch is 0600. Darwin uses it by default when no tmpfs is
     available; Linux/CI must pass --insecure-cache explicitly
   - Cache includes a hash of your data path for validation
@@ -83,6 +85,10 @@ var insecureCacheConfirm = confirmPrompt
 // enableInsecureCache redirects session cache writes to the disk escape hatch;
 // the seam lets tests observe the opt-in without flipping package state.
 var enableInsecureCache = session.EnableInsecureCache
+
+// noSessionRuntimeHint is the seam for rendering an isolation hint when
+// `session status` finds no active session; tests may override it.
+var noSessionRuntimeHint = session.NoSessionRuntimeHint
 
 // runSessionSave runs one session-cache write for `session start` (fresh start
 // or renewal). A write that fails because no platform-verified secure store is
@@ -308,6 +314,9 @@ var sessionStatusCmd = &cobra.Command{
 		switch status.State {
 		case session.StateNoSession:
 			fmt.Println("Session: No active session")
+			if hint := noSessionRuntimeHint(); hint != "" {
+				fmt.Printf("Hint: %s\n", hint)
+			}
 			return nil
 		case session.StateActive:
 			fmt.Println("Session: Active")

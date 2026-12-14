@@ -17,6 +17,9 @@ func isolateSessionCache(t *testing.T) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	originalDefaultRuntime := defaultLinuxRuntimeDir
+	defaultLinuxRuntimeDir = func() string { return "" }
+	t.Cleanup(func() { defaultLinuxRuntimeDir = originalDefaultRuntime })
 	originalProbe := runtimeFilesystemProbe
 	runtimeFilesystemProbe = func(string) (runtimeFilesystemKind, error) {
 		return runtimeFilesystemMemory, nil

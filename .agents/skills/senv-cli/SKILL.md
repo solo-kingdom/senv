@@ -50,6 +50,7 @@ senv 是自建 CLI：AES-256-GCM 加密存储环境变量（env）、文本块�
 - **多缓存新者优先**：同一槽位同时有平台存储与逃生舱两份缓存时，按 `created_at` 选新的一份完成校验并复用，保留另一份；时间戳完全相同才报错要求 `senv session clear --all`。被选中的缓存仍须过 salt/key 校验。
 - **重认证根因**：需要重新输密码时，错误给出根因（`expired`/`restarted`/`vault-changed`/`multiple-cache`/`unreadable`/`metadata-replaced`）**加一条确定动作**。`multiple-cache` 与 `unreadable` 不会引导去输密码（输密码也修不好），agent 遇到时应报告根因而不是尝试 `session start`。
 - **MCP 绑定到 vault**：每个请求按 `keyHash+saltHash+dataPathHash` 校验，session ID 只进审计。**重新 `session start` 不再撤销正在运行的 MCP**；`session clear`、salt 变化（rekey/换密码）才会拒绝，需要时重启 MCP server。
+- **Linux 默认 runtime 探测**：`XDG_RUNTIME_DIR` 未设置时（如子进程/agent 裁剪环境），Linux 自动探测归属当前用户、`0700` 权限且为 tmpfs/ramfs 的 `/run/user/<uid>`，直接复用登录会话缓存；仅当该目录不可达（如挂载隔离沙箱）时回退 `$TMPDIR`，`senv session status` 无会话时会附 `Hint:` 提示排查隔离。
 
 ## 耗时日志（perf log）
 
