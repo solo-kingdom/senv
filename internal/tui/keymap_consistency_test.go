@@ -253,6 +253,65 @@ var keymapConsistencyContract = []struct {
 		},
 		want: []string{"esc", "enter"},
 	},
+	{
+		name: "skill/group",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.focus = skillPaneGroup
+			t.groups = []skillGroupRow{{name: skillAllLabel, isAll: true}, {name: "work"}}
+			t.groupIndex = 1
+			return t
+		},
+		want: []string{"up", "down", "left", "right", "g", "G", "pgup", "pgdown",
+			"+", "e", "d", "enter", "m", "x", "X", "u", "U", "s", "n", "v", "c", "C", "p", "/", "ctrl+r"},
+		absent: []string{"t"},
+	},
+	{
+		name: "skill/list",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.focus = skillPaneList
+			return t
+		},
+		want: []string{"up", "down", "left", "right", "g", "G", "pgup", "pgdown",
+			"n", "e", "d", "enter", "t", "+", "v", "m", "c", "C", "p", "s", "x", "X", "u", "U", "/", "ctrl+r"},
+	},
+	{
+		name: "skill/group-members",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.mode = skillModeGroupMembers
+			return t
+		},
+		want: []string{"up", "down", "space", "a", "enter", "esc"},
+	},
+	{
+		name: "skill/skill-groups",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.mode = skillModeSkillGroups
+			return t
+		},
+		want: []string{"up", "down", "space", "a", "enter", "esc"},
+	},
+	{
+		name: "skill/group-delete",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.mode = skillModeGroupDelete
+			return t
+		},
+		want: []string{"enter", "y", "esc", "n"},
+	},
+	{
+		name: "skill/plan",
+		new: func() Tab {
+			t := newSkillTab(Managers{})
+			t.mode = skillModePlan
+			return t
+		},
+		want: []string{"enter", "y", "esc", "n"},
+	},
 }
 
 // registeredKeySet 把 Bindings() 展开为键Token集合（"enter/y" 视为 enter、y

@@ -33,25 +33,28 @@ func writeSkillFixture(t *testing.T, name string) string {
 func resetSkillFlags(t *testing.T) {
 	t.Helper()
 	reset := func() {
-		skillSource, skillGroup, skillDescription, skillForce = "", "", "", false
+		skillSource, skillGroup, skillAddExtraGroups, skillDescription, skillForce = "", "", nil, "", false
 		skillAddDefault, skillAddNoDefault = false, false
 		skillAddScope, skillAddInstallPath, skillAddTargets = "", "", nil
 		skillAddExtra, skillAddExtraFile = "", ""
 		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount = "", "", ""
 		skillAddVersion, skillAddNote = "", ""
-		skillEditGroup, skillEditDescription, skillEditDefault = "", "", ""
+		skillEditGroup, skillEditAddGroups, skillEditRemoveGroups = "", nil, nil
+		skillEditDescription, skillEditDefault = "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
 		skillEditUpstream, skillEditUpstreamMount = "", ""
-		skillListGroup, skillListDefaultOnly, skillListScope, skillListJSON = "", false, "", false
+		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON = nil, false, "", false
 		skillVersionListJSON = false
+		skillGrpListJSON, skillGrpShowJSON = false, false
 		skillGrpDescription, skillGrpDefault, skillGrpEditDefault = "", false, ""
 		skillGrpScope, skillGrpInstallPath, skillGrpTargets = "", "", nil
+		skillGrpSkills, skillGrpDeleteForce, skillGrpMemberClear = nil, false, false
 		skillUpstreamFetchOpts = skill.FetchOptions{}
 		skillUpListJSON, skillUpAddMount, skillUpAddPull, skillUpAddForce = false, "", false, false
 		skillUpEditSource, skillUpEditMount = "", ""
-		skillCheckUpGroup, skillCheckUpAll, skillCheckUpNames, skillCheckUpJSON, skillCheckUpExitCode = "", false, nil, false, false
-		skillPullGroup, skillPullAll, skillPullNames, skillPullForce, skillPullDryRun, skillPullYes = "", false, nil, false, false, false
+		skillCheckUpGroup, skillCheckUpAll, skillCheckUpNames, skillCheckUpJSON, skillCheckUpExitCode = nil, false, nil, false, false
+		skillPullGroup, skillPullAll, skillPullNames, skillPullForce, skillPullDryRun, skillPullYes = nil, false, nil, false, false, false
 		skillPullVersion, skillPullNote = "", ""
 	}
 	reset()
@@ -279,5 +282,166 @@ func TestSkillVersionCLIFlow(t *testing.T) {
 	}
 	if !strings.Contains(rmBuf.String(), "Removed version 1.1.0") {
 		t.Fatalf("version remove = %s", rmBuf.String())
+	}
+}
+
+func TestSkillCustomGroupCommandsAndMultiGroupFiltering(t *testing.T) {
+	newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	// 1. 添加基础技能
+	skillGroup = "core"
+	skillSource = writeSkillFixture(t, "alpha")
+	captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"alpha"}); err != nil {
+			t.Fatalf("add alpha: %v", err)
+		}
+	})
+	skillSource = writeSkillFixture(t, "beta")
+	captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"beta"}); err != nil {
+			t.Fatalf("add beta: %v", err)
+		}
+	})
+	skillGroup = ""
+
+	// 2. group add 带初始成员 --skill
+	skillGrpDescription = "work scene"
+	skillGrpSkills = []string{"alpha"}
+	captureStdout(t, func() {
+		if err := skillGroupAddCmd.RunE(skillGroupAddCmd, []string{"work"}); err != nil {
+			t.Fatalf("group add work: %v", err)
+		}
+	})
+	skillGrpSkills = nil
+	skillGrpDescription = "ops scene"
+	captureStdout(t, func() {
+		if err := skillGroupAddCmd.RunE(skillGroupAddCmd, []string{"ops"}); err != nil {
+			t.Fatalf("group add ops: %v", err)
+		}
+	})
+
+	// 3. skill add --extra-group
+	skillGroup = "work"
+	skillAddExtraGroups = []string{"ops"}
+	skillSource = writeSkillFixture(t, "gamma")
+	captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"gamma"}); err != nil {
+			t.Fatalf("add gamma with extra-group: %v", err)
+		}
+	})
+	skillGroup, skillAddExtraGroups = "", nil
+
+	// 4. group member add / remove / set + group show
+	var buf bytes.Buffer
+	mc := &cobra.Command{}
+	mc.SetOut(&buf)
+	if err := skillGroupMemberAddCmd.RunE(mc, []string{"work", "beta"}); err != nil {
+		t.Fatalf("group member add: %v", err)
+	}
+	if err := skillGroupMemberRemoveCmd.RunE(mc, []string{"work", "gamma"}); err == nil {
+		t.Fatal("removing primary member gamma from work must fail")
+	}
+	if err := skillGroupMemberRemoveCmd.RunE(mc, []string{"work", "beta"}); err != nil {
+		t.Fatalf("group member remove beta: %v", err)
+	}
+	if err := skillGroupMemberSetCmd.RunE(mc, []string{"ops", "alpha", "beta"}); err != nil {
+		t.Fatalf("group member set ops: %v", err)
+	}
+
+	var showBuf bytes.Buffer
+	sc := &cobra.Command{}
+	sc.SetOut(&showBuf)
+	if err := skillGroupShowCmd.RunE(sc, []string{"work"}); err != nil {
+		t.Fatalf("group show work: %v", err)
+	}
+	if !strings.Contains(showBuf.String(), "Members (2: 1 primary, 1 extra):") ||
+		!strings.Contains(showBuf.String(), "alpha@v1 [extra; primary: core]") ||
+		!strings.Contains(showBuf.String(), "gamma@v1 [primary]") {
+		t.Fatalf("unexpected group show output:\n%s", showBuf.String())
+	}
+
+	// 5. skill edit --add-group / --remove-group + skill show / list
+	skillEditAddGroups = []string{"default"}
+	skillEditRemoveGroups = []string{"ops"}
+	captureStdout(t, func() {
+		if err := skillEditCmd.RunE(&cobra.Command{}, []string{"gamma"}); err != nil {
+			t.Fatalf("skill edit --add-group/--remove-group: %v", err)
+		}
+	})
+	skillEditAddGroups, skillEditRemoveGroups = nil, nil
+
+	showGamma := captureStdout(t, func() {
+		if err := skillShowCmd.RunE(&cobra.Command{}, []string{"gamma"}); err != nil {
+			t.Fatalf("skill show gamma: %v", err)
+		}
+	})
+	if !strings.Contains(showGamma, "Group: work") || !strings.Contains(showGamma, "Extra Groups: default") || strings.Contains(showGamma, "Extra Groups: default, ops") {
+		t.Fatalf("skill show gamma unexpected extra groups:\n%s", showGamma)
+	}
+
+	// 加回 ops 供后续多组过滤与删组验证
+	skillEditAddGroups = []string{"ops"}
+	captureStdout(t, func() {
+		if err := skillEditCmd.RunE(&cobra.Command{}, []string{"gamma"}); err != nil {
+			t.Fatalf("skill edit --add-group ops: %v", err)
+		}
+	})
+	skillEditAddGroups = nil
+
+	// 5b. check-upstream --group 命中额外成员
+	upDir := writeSkillFixture(t, "alpha")
+	upEditCmd := &cobra.Command{}
+	upEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "")
+	if err := upEditCmd.Flags().Set("upstream", upDir); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := skillEditCmd.RunE(upEditCmd, []string{"alpha"}); err != nil {
+			t.Fatalf("skill edit --upstream: %v", err)
+		}
+	})
+	skillEditUpstream = ""
+	skillCheckUpGroup = []string{"work"}
+	var upBuf bytes.Buffer
+	uc := &cobra.Command{}
+	uc.SetOut(&upBuf)
+	if err := skillCheckUpstreamCmd.RunE(uc, nil); err != nil {
+		t.Fatalf("check-upstream --group work: %v", err)
+	}
+	if !strings.Contains(upBuf.String(), "alpha") {
+		t.Fatalf("check-upstream --group work should include extra member alpha:\n%s", upBuf.String())
+	}
+	skillCheckUpGroup = nil
+
+	// 6. skill list --group 多组过滤
+	skillListGroups = []string{"work,ops"}
+	listOut := captureStdout(t, func() {
+		if err := skillListCmd.RunE(&cobra.Command{}, nil); err != nil {
+			t.Fatalf("skill list multi-group: %v", err)
+		}
+	})
+	if !strings.Contains(listOut, "alpha@v1") || !strings.Contains(listOut, "beta@v1") || !strings.Contains(listOut, "gamma@v1") {
+		t.Fatalf("multi-group skill list missing entries:\n%s", listOut)
+	}
+	skillListGroups = nil
+
+	// 7. group delete --force 保留 skill 本体
+	if err := skillGroupDeleteCmd.RunE(&cobra.Command{}, []string{"ops"}); err == nil {
+		t.Fatal("group delete without --force on non-empty extra group must fail")
+	}
+	skillGrpDeleteForce = true
+	captureStdout(t, func() {
+		if err := skillGroupDeleteCmd.RunE(&cobra.Command{}, []string{"ops"}); err != nil {
+			t.Fatalf("group delete --force: %v", err)
+		}
+	})
+	skillGrpDeleteForce = false
+	if err := skillGroupMemberSetCmd.RunE(mc, []string{"work"}); err == nil {
+		t.Fatal("group member set without ids and without --clear must fail")
+	}
+	skillGrpMemberClear = true
+	if err := skillGroupMemberSetCmd.RunE(mc, []string{"work"}); err != nil {
+		t.Fatalf("group member set --clear: %v", err)
 	}
 }

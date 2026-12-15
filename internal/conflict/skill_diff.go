@@ -205,8 +205,22 @@ func RenderSkillIndexDiff(localBlob, remoteBlob []byte) string {
 			fmt.Fprintf(&b, "    group %s: remote added\n", g)
 		} else if !hasR {
 			fmt.Fprintf(&b, "    group %s: local only (remote deleted)\n", g)
-		} else if lg.Description != rg.Description || lg.InstallScope != rg.InstallScope || lg.InstallPath != rg.InstallPath {
-			fmt.Fprintf(&b, "    group %s: policy/description changed\n", g)
+		} else {
+			if lg.Description != rg.Description || !boolPtrEqual(lg.DefaultInstall, rg.DefaultInstall) ||
+				lg.InstallScope != rg.InstallScope || lg.InstallPath != rg.InstallPath || !stringSliceEqual(lg.Targets, rg.Targets) {
+				fmt.Fprintf(&b, "    group %s: policy/description changed\n", g)
+			}
+			localOnly, remoteOnly := diffStringSets(lg.Skills, rg.Skills)
+			if len(localOnly) > 0 || len(remoteOnly) > 0 {
+				fmt.Fprintf(&b, "    group %s members:", g)
+				if len(localOnly) > 0 {
+					fmt.Fprintf(&b, " local-only=[%s]", strings.Join(localOnly, ","))
+				}
+				if len(remoteOnly) > 0 {
+					fmt.Fprintf(&b, " remote-only=[%s]", strings.Join(remoteOnly, ","))
+				}
+				b.WriteByte('\n')
+			}
 		}
 	}
 
@@ -256,6 +270,52 @@ func RenderSkillIndexDiff(localBlob, remoteBlob []byte) string {
 		b.WriteString("    no semantic differences\n")
 	}
 	return b.String()
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func diffStringSets(localList, remoteList []string) (localOnly, remoteOnly []string) {
+	lSet := make(map[string]bool, len(localList))
+	rSet := make(map[string]bool, len(remoteList))
+	for _, s := range localList {
+		lSet[s] = true
+	}
+	for _, s := range remoteList {
+		rSet[s] = true
+	}
+	for s := range lSet {
+		if !rSet[s] {
+			localOnly = append(localOnly, s)
+		}
+	}
+	for s := range rSet {
+		if !lSet[s] {
+			remoteOnly = append(remoteOnly, s)
+		}
+	}
+	sort.Strings(localOnly)
+	sort.Strings(remoteOnly)
+	return localOnly, remoteOnly
 }
 
 func versionOrDash(v string) string {

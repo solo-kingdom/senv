@@ -608,3 +608,160 @@ func TestManagerAddCompressibleOver1MiBAndShowApply(t *testing.T) {
 		t.Fatalf("restored ref.md mismatch: len=%d err=%v", len(got), err)
 	}
 }
+
+func TestManagerCustomGroupsAndMembership(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	yes := true
+
+	// 1. 先建技能，再建带初始成员的自定义场景组
+	if _, err := mgr.Add(AddOptions{ID: "alpha", SourceDir: skillSource(t, "alpha", nil), Group: "core", Description: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Add(AddOptions{ID: "beta", SourceDir: skillSource(t, "beta", nil), Group: "core", Description: "beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AddGroup(GroupOptions{
+		Name:           "work",
+		Description:    "work scene",
+		DefaultInstall: &yes,
+		Skills:         []string{"alpha"},
+	}); err != nil {
+		t.Fatalf("AddGroup work with initial skills: %v", err)
+	}
+	if _, err := mgr.AddGroup(GroupOptions{Name: "ops", Description: "ops scene"}); err != nil {
+		t.Fatalf("AddGroup ops: %v", err)
+	}
+
+	// 2. Add 带 --extra-group（含自动忽略不存在组的校验）
+	if _, err := mgr.Add(AddOptions{
+		ID:          "gamma",
+		SourceDir:   skillSource(t, "gamma", nil),
+		Group:       "work",
+		ExtraGroups: []string{"nonexistent"},
+	}); err == nil {
+		t.Fatal("Add with unknown extra group must fail")
+	}
+	if _, err := mgr.Add(AddOptions{
+		ID:          "gamma",
+		SourceDir:   skillSource(t, "gamma", nil),
+		Group:       "work",
+		ExtraGroups: []string{"ops", "default"},
+	}); err != nil {
+		t.Fatalf("Add gamma with ExtraGroups: %v", err)
+	}
+
+	// 3. GetGroup 与 ListGroups 统计
+	detail, err := mgr.GetGroup("work")
+	if err != nil {
+		t.Fatalf("GetGroup work: %v", err)
+	}
+	if detail.PrimaryCount != 1 || detail.ExtraCount != 1 || len(detail.Members) != 2 {
+		t.Fatalf("GetGroup work = %+v", detail)
+	}
+	groups, err := mgr.ListGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workSum GroupSummary
+	for _, g := range groups {
+		if g.Group.Name == "work" {
+			workSum = g
+		}
+	}
+	if workSum.Count != 2 || workSum.PrimaryCount != 1 || workSum.ExtraCount != 1 {
+		t.Fatalf("work summary = %+v", workSum)
+	}
+
+	// 4. AddGroupMembers / RemoveGroupMembers / SetGroupMembers
+	if _, err := mgr.AddGroupMembers("work", []string{"beta", "gamma"}); err != nil {
+		t.Fatalf("AddGroupMembers: %v", err)
+	}
+	if _, err := mgr.RemoveGroupMembers("work", []string{"gamma"}); err == nil {
+		t.Fatal("removing primary member via RemoveGroupMembers must fail")
+	}
+	if _, err := mgr.RemoveGroupMembers("work", []string{"beta"}); err != nil {
+		t.Fatalf("RemoveGroupMembers extra: %v", err)
+	}
+	if _, err := mgr.SetGroupMembers("ops", []string{"alpha", "beta"}); err != nil {
+		t.Fatalf("SetGroupMembers: %v", err)
+	}
+
+	// 5. ListWithPolicy 多组并集去重 + EffectivePolicy 保持主组继承
+	listed, _, err := mgr.ListWithPolicy(ListFilter{Groups: []string{"work", "ops"}})
+	if err != nil {
+		t.Fatalf("ListWithPolicy multi-group: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("union of work+ops want 3 skills (alpha,beta,gamma), got %d: %+v", len(listed), listed)
+	}
+	for _, it := range listed {
+		if it.Entry.ID == "alpha" {
+			if it.Policy.DefaultInstall {
+				t.Fatalf("alpha EffectivePolicy should inherit primary core (false), not extra work: %+v", it.Policy)
+			}
+			if len(it.ExtraGroups) != 2 {
+				t.Fatalf("alpha ExtraGroups = %v, want [ops work]", it.ExtraGroups)
+			}
+		}
+	}
+
+	// 6. Edit 迁主组与 AddGroups/RemoveGroups
+	newWork := "work"
+	edited, err := mgr.Edit(EditOptions{
+		ID:           "alpha",
+		Group:        &newWork,
+		RemoveGroups: []string{"ops"},
+		AddGroups:    []string{"default"},
+	})
+	if err != nil {
+		t.Fatalf("Edit alpha: %v", err)
+	}
+	if edited.Group != "work" {
+		t.Fatalf("edited Group = %q, want work", edited.Group)
+	}
+	showAlpha, err := mgr.Show("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(showAlpha.ExtraGroups) != 1 || showAlpha.ExtraGroups[0] != "default" {
+		t.Fatalf("alpha ExtraGroups after edit = %v, want [default]", showAlpha.ExtraGroups)
+	}
+
+	// 7. SetSkillExtraGroups（含归入隐式主组 core 作为额外组）
+	extraAfterSet, err := mgr.SetSkillExtraGroups("gamma", []string{"core", "ops"})
+	if err != nil {
+		t.Fatalf("SetSkillExtraGroups: %v", err)
+	}
+	if len(extraAfterSet) != 2 || extraAfterSet[0] != "core" || extraAfterSet[1] != "ops" {
+		t.Fatalf("gamma ExtraGroups = %v, want [core ops]", extraAfterSet)
+	}
+
+	// 8. DeleteGroupWithOptions 保护与 --force
+	if err := mgr.DeleteGroupWithOptions("work", true); err == nil {
+		t.Fatal("deleting group with primary skills must fail even with force=true")
+	}
+	if err := mgr.DeleteGroup("ops"); err == nil {
+		t.Fatal("deleting group with extra skills without force must fail")
+	}
+	if err := mgr.DeleteGroupWithOptions("ops", true); err != nil {
+		t.Fatalf("DeleteGroupWithOptions(ops, true): %v", err)
+	}
+	if _, err := mgr.Get("gamma"); err != nil {
+		t.Fatalf("deleting extra-only group must keep skill gamma: %v", err)
+	}
+
+	// 9. Remove(id) 自动清理所有分组中的额外成员引用
+	if _, err := mgr.AddGroup(GroupOptions{Name: "scene", Description: "s", Skills: []string{"gamma"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Remove("gamma"); err != nil {
+		t.Fatalf("Remove gamma: %v", err)
+	}
+	sceneDetail, err := mgr.GetGroup("scene")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sceneDetail.Members) != 0 {
+		t.Fatalf("scene members after Remove(gamma) = %+v, want empty", sceneDetail.Members)
+	}
+}

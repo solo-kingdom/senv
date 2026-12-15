@@ -112,3 +112,18 @@ func TestRenderSkillIndexDiffAndCollision(t *testing.T) {
 		t.Fatalf("expected version collision and remote added in skill_index diff:\n%s", out)
 	}
 }
+
+func TestRenderSkillIndexDiffGroupMembers(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	local := []byte(`{"groups":{"work":{"name":"work","skills":["a","b"]}},"skills":{"a":{"id":"a","group":"core"},"b":{"id":"b","group":"core"},"c":{"id":"c","group":"core"}}}`)
+	remote := []byte(`{"groups":{"work":{"name":"work","skills":["b","c"]}},"skills":{"a":{"id":"a","group":"core"},"b":{"id":"b","group":"core"},"c":{"id":"c","group":"core"}}}`)
+	detail := provider.ConflictDetail{
+		Kind:   provider.KindSkillIndex,
+		Local:  provider.ConflictSide{Revision: 1, Size: len(local), Ciphertext: local},
+		Remote: provider.ConflictSide{Revision: 2, Size: len(remote), Ciphertext: remote},
+	}
+	out := RenderDetail(detail, Auth{Key: key, RemoteKeyCompatible: true}, true)
+	if !strings.Contains(out, "group work members:") || !strings.Contains(out, "local-only=[a]") || !strings.Contains(out, "remote-only=[c]") {
+		t.Fatalf("expected group member diff in skill_index diff:\n%s", out)
+	}
+}

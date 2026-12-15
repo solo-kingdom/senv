@@ -56,6 +56,7 @@ type AddOptions struct {
 	ID             string
 	SourceDir      string
 	Group          string // 空：新建时用 default；Force 替换时沿用原分组
+	ExtraGroups    []string
 	Description    string
 	DescriptionSet bool // Force 替换时：false 且 Description=="" 则保留原说明；true 则按 Description 覆盖（可清空）
 	DefaultInstall *bool
@@ -81,6 +82,8 @@ type AddOptions struct {
 type EditOptions struct {
 	ID                string
 	Group             *string
+	AddGroups         []string
+	RemoveGroups      []string
 	Description       *string
 	DefaultInstallSet bool
 	DefaultInstall    *bool // DefaultInstallSet=true 且为 nil 表示清除回继承
@@ -105,6 +108,7 @@ type GroupOptions struct {
 	InstallScope   string
 	InstallPath    string
 	Targets        []string
+	Skills         []string
 }
 
 // GroupEditOptions 是 EditGroup 的参数。
@@ -123,22 +127,42 @@ type GroupEditOptions struct {
 
 // GroupSummary 是 ListGroups 返回的分组摘要。
 type GroupSummary struct {
-	Group    storage.SkillGroup `json:"group"`
-	Count    int                `json:"count"`
-	Explicit bool               `json:"explicit"` // 是否已在 index.Groups 中显式登记
+	Group        storage.SkillGroup `json:"group"`
+	Count        int                `json:"count"`
+	PrimaryCount int                `json:"primary_count"`
+	ExtraCount   int                `json:"extra_count"`
+	Explicit     bool               `json:"explicit"` // 是否已在 index.Groups 中显式登记
+}
+
+// GroupMember 描述一个分组内的成员条目及其角色（主归属或额外成员）。
+type GroupMember struct {
+	Entry   storage.SkillEntry           `json:"entry"`
+	Policy  storage.SkillEffectivePolicy `json:"policy"`
+	Primary bool                         `json:"primary"`
+}
+
+// GroupDetail 是 GetGroup 返回的分组详情。
+type GroupDetail struct {
+	Group        storage.SkillGroup `json:"group"`
+	Explicit     bool               `json:"explicit"`
+	PrimaryCount int                `json:"primary_count"`
+	ExtraCount   int                `json:"extra_count"`
+	Members      []GroupMember      `json:"members"`
 }
 
 // ListFilter 是 ListWithPolicy 的过滤条件。
 type ListFilter struct {
 	Group       string
+	Groups      []string
 	DefaultOnly bool
 	Scope       string // "" | "global" | "project"
 }
 
 // ListedSkill 包含条目元数据与其继承分组后的生效策略。
 type ListedSkill struct {
-	Entry  storage.SkillEntry           `json:"entry"`
-	Policy storage.SkillEffectivePolicy `json:"policy"`
+	Entry       storage.SkillEntry           `json:"entry"`
+	Policy      storage.SkillEffectivePolicy `json:"policy"`
+	ExtraGroups []string                     `json:"extra_groups,omitempty"`
 }
 
 // Add 把 SourceDir 打包、校验并加密入库。id 在整个 vault 内全局唯一。
@@ -151,6 +175,11 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 			return nil, err
 		}
 	}
+	extraGroups, err := normalizeSkillGroupList(opts.ExtraGroups)
+	if err != nil {
+		return nil, err
+	}
+	opts.ExtraGroups = extraGroups
 	description, err := storage.ValidateDescription(opts.Description, true)
 	if err != nil {
 		return nil, err
@@ -586,6 +615,24 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		return nil, fmt.Errorf("install_path %q requires install_scope=project (on the skill or its group %q)", entry.InstallPath, group)
 	}
 
+	for _, extraGrp := range opts.ExtraGroups {
+		if extraGrp == group {
+			continue
+		}
+		grp, err := ensureExistingGroupLocked(index, extraGrp)
+		if err != nil {
+			return nil, err
+		}
+		addMemberToGroup(&grp, opts.ID)
+		index.Groups[extraGrp] = grp
+	}
+	if exists && existing.NormalizedGroup() != group {
+		if grp, ok := index.Groups[group]; ok {
+			removeMemberFromGroup(&grp, opts.ID)
+			index.Groups[group] = grp
+		}
+	}
+
 	index.Skills[opts.ID] = entry
 	if err := m.storage.SaveSkillIndexWithKey(index, key); err != nil {
 		return nil, fmt.Errorf("failed to save skill index: %w", err)
@@ -616,6 +663,25 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 			return nil, err
 		}
 		newGroup = g
+	}
+	addGroups, err := normalizeSkillGroupList(opts.AddGroups)
+	if err != nil {
+		return nil, err
+	}
+	removeGroups, err := normalizeSkillGroupList(opts.RemoveGroups)
+	if err != nil {
+		return nil, err
+	}
+	if len(addGroups) > 0 && len(removeGroups) > 0 {
+		addSet := make(map[string]bool, len(addGroups))
+		for _, g := range addGroups {
+			addSet[g] = true
+		}
+		for _, g := range removeGroups {
+			if addSet[g] {
+				return nil, fmt.Errorf("group %q cannot be in both --add-group and --remove-group", g)
+			}
+		}
 	}
 	var newDesc string
 	if opts.Description != nil {
@@ -675,7 +741,7 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 	}
 
 	var result *storage.SkillEntry
-	err := m.mutate(func(locked *Manager) error {
+	err = m.mutate(func(locked *Manager) error {
 		key, err := locked.cryptoKey()
 		if err != nil {
 			return err
@@ -753,6 +819,36 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		}
 		if updated.InstallPath != "" && index.EffectivePolicy(updated).InstallScope != storage.SkillScopeProject {
 			return fmt.Errorf("install_path %q requires install_scope=project (on the skill or its group %q)", updated.InstallPath, targetGroup)
+		}
+
+		if targetGroup != oldGroup {
+			if grp, ok := index.Groups[targetGroup]; ok {
+				removeMemberFromGroup(&grp, opts.ID)
+				index.Groups[targetGroup] = grp
+			}
+		}
+		for _, g := range removeGroups {
+			if !index.HasGroup(g) {
+				return fmt.Errorf("skill group %q not found", g)
+			}
+			if g == targetGroup {
+				return fmt.Errorf("cannot remove skill %q from its primary group %q (use --group to change primary group)", opts.ID, targetGroup)
+			}
+			if grp, ok := index.Groups[g]; ok {
+				removeMemberFromGroup(&grp, opts.ID)
+				index.Groups[g] = grp
+			}
+		}
+		for _, g := range addGroups {
+			if g == targetGroup {
+				continue
+			}
+			grp, err := ensureExistingGroupLocked(index, g)
+			if err != nil {
+				return err
+			}
+			addMemberToGroup(&grp, opts.ID)
+			index.Groups[g] = grp
 		}
 
 		if targetGroup != oldGroup {
@@ -1008,14 +1104,14 @@ func (m *Manager) ListGroups() ([]GroupSummary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load skill index: %w", err)
 	}
-	counts := map[string]int{}
+	primaryCounts := map[string]int{}
 	names := map[string]bool{}
 	for name := range index.Groups {
 		names[name] = true
 	}
 	for _, entry := range index.Skills {
 		g := entry.NormalizedGroup()
-		counts[g]++
+		primaryCounts[g]++
 		names[g] = true
 	}
 	out := make([]GroupSummary, 0, len(names))
@@ -1024,10 +1120,14 @@ func (m *Manager) ListGroups() ([]GroupSummary, error) {
 		if !explicit {
 			grp = storage.SkillGroup{Name: name}
 		}
+		primaryCount := primaryCounts[name]
+		extraCount := len(index.GroupExtraMemberIDs(name))
 		out = append(out, GroupSummary{
-			Group:    grp,
-			Count:    counts[name],
-			Explicit: explicit,
+			Group:        grp,
+			Count:        primaryCount + extraCount,
+			PrimaryCount: primaryCount,
+			ExtraCount:   extraCount,
+			Explicit:     explicit,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1040,6 +1140,56 @@ func (m *Manager) ListGroups() ([]GroupSummary, error) {
 		return out[i].Group.Name < out[j].Group.Name
 	})
 	return out, nil
+}
+
+// GetGroup 返回单个分组的详情（元信息、主归属成员与额外成员）。
+func (m *Manager) GetGroup(name string) (*GroupDetail, error) {
+	norm, err := storage.ValidateSkillGroup(name)
+	if err != nil {
+		return nil, err
+	}
+	key, err := m.cryptoKey()
+	if err != nil {
+		return nil, err
+	}
+	index, err := m.storage.LoadSkillIndexWithKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load skill index: %w", err)
+	}
+	if !index.HasGroup(norm) {
+		return nil, fmt.Errorf("skill group %q not found", norm)
+	}
+	grp, explicit := index.Groups[norm]
+	if !explicit {
+		grp = storage.SkillGroup{Name: norm}
+	}
+	memberIDs := index.GroupMemberIDs(norm)
+	members := make([]GroupMember, 0, len(memberIDs))
+	primaryCount, extraCount := 0, 0
+	for _, id := range memberIDs {
+		entry, ok := index.Skills[id]
+		if !ok {
+			continue
+		}
+		primary := entry.NormalizedGroup() == norm
+		if primary {
+			primaryCount++
+		} else {
+			extraCount++
+		}
+		members = append(members, GroupMember{
+			Entry:   entry,
+			Policy:  index.EffectivePolicy(entry),
+			Primary: primary,
+		})
+	}
+	return &GroupDetail{
+		Group:        grp,
+		Explicit:     explicit,
+		PrimaryCount: primaryCount,
+		ExtraCount:   extraCount,
+		Members:      members,
+	}, nil
 }
 
 // AddGroup 显式登记一个 skill 分组及其默认安装策略。
@@ -1071,6 +1221,10 @@ func (m *Manager) AddGroup(opts GroupOptions) (*storage.SkillGroup, error) {
 	if err != nil {
 		return nil, err
 	}
+	skillIDs, err := normalizeSkillIDList(opts.Skills)
+	if err != nil {
+		return nil, err
+	}
 
 	var result *storage.SkillGroup
 	err = m.mutate(func(locked *Manager) error {
@@ -1085,6 +1239,17 @@ func (m *Manager) AddGroup(opts GroupOptions) (*storage.SkillGroup, error) {
 		if _, exists := index.Groups[name]; exists {
 			return fmt.Errorf("skill group %q already exists (use 'senv skill group edit' to update it)", name)
 		}
+		var extraSkills []string
+		for _, id := range skillIDs {
+			entry, ok := index.Skills[id]
+			if !ok {
+				return fmt.Errorf("skill %q not found", id)
+			}
+			if entry.NormalizedGroup() != name {
+				extraSkills = append(extraSkills, id)
+			}
+		}
+		sort.Strings(extraSkills)
 		grp := storage.SkillGroup{
 			Name:           name,
 			Description:    desc,
@@ -1092,12 +1257,14 @@ func (m *Manager) AddGroup(opts GroupOptions) (*storage.SkillGroup, error) {
 			InstallScope:   scope,
 			InstallPath:    installPath,
 			Targets:        targets,
+			Skills:         extraSkills,
 		}
 		index.Groups[name] = grp
 		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
 			return fmt.Errorf("failed to save skill index: %w", err)
 		}
-		result = &grp
+		saved := index.Groups[name]
+		result = &saved
 		return nil
 	})
 	if err != nil {
@@ -1207,8 +1374,13 @@ func (m *Manager) EditGroup(opts GroupEditOptions) (*storage.SkillGroup, error) 
 	return result, nil
 }
 
-// DeleteGroup 删除空的 skill 分组（default 组不可删除）。
+// DeleteGroup 删除空的 skill 分组（default 组及含主/额外成员的组均不可直接删除）。
 func (m *Manager) DeleteGroup(name string) error {
+	return m.DeleteGroupWithOptions(name, false)
+}
+
+// DeleteGroupWithOptions 删除 skill 分组；仅含额外成员引用的自定义组在 force=true 时允许删除（保留所有 skill 本体）。
+func (m *Manager) DeleteGroupWithOptions(name string, force bool) error {
 	norm, err := storage.ValidateSkillGroup(name)
 	if err != nil {
 		return err
@@ -1225,25 +1397,267 @@ func (m *Manager) DeleteGroup(name string) error {
 		if err != nil {
 			return fmt.Errorf("failed to load skill index: %w", err)
 		}
+		for _, e := range index.Skills {
+			if e.NormalizedGroup() == norm {
+				return fmt.Errorf("skill group %q is not empty (contains primary skill %q)", norm, e.ID)
+			}
+		}
 		if _, exists := index.Groups[norm]; !exists {
 			return fmt.Errorf("skill group %q not found", norm)
 		}
-		for _, e := range index.Skills {
-			if e.NormalizedGroup() == norm {
-				return fmt.Errorf("skill group %q is not empty (contains skill %q)", norm, e.ID)
-			}
+		if extra := index.GroupExtraMemberIDs(norm); len(extra) > 0 && !force {
+			return fmt.Errorf("skill group %q has %d extra skill member(s); pass --force to delete the group without removing skills", norm, len(extra))
 		}
 		delete(index.Groups, norm)
 		return locked.storage.SaveSkillIndexWithKey(index, key)
 	})
 }
 
+// AddGroupMembers 为分组新增额外 skill 成员（目标组须已存在；主归属已为该组的条目自动跳过）。
+func (m *Manager) AddGroupMembers(group string, ids []string) (*storage.SkillGroup, error) {
+	normGroup, err := storage.ValidateSkillGroup(group)
+	if err != nil {
+		return nil, err
+	}
+	cleanIDs, err := normalizeSkillIDList(ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(cleanIDs) == 0 {
+		return nil, fmt.Errorf("at least one skill id is required")
+	}
+	var result *storage.SkillGroup
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		grp, err := ensureExistingGroupLocked(index, normGroup)
+		if err != nil {
+			return err
+		}
+		for _, id := range cleanIDs {
+			entry, ok := index.Skills[id]
+			if !ok {
+				return fmt.Errorf("skill %q not found", id)
+			}
+			if entry.NormalizedGroup() == normGroup {
+				continue
+			}
+			addMemberToGroup(&grp, id)
+		}
+		index.Groups[normGroup] = grp
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		saved := index.Groups[normGroup]
+		result = &saved
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// RemoveGroupMembers 从分组移除额外 skill 成员；遇到主归属为该组的条目时报错提示改用 skill edit --group。
+func (m *Manager) RemoveGroupMembers(group string, ids []string) (*storage.SkillGroup, error) {
+	normGroup, err := storage.ValidateSkillGroup(group)
+	if err != nil {
+		return nil, err
+	}
+	cleanIDs, err := normalizeSkillIDList(ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(cleanIDs) == 0 {
+		return nil, fmt.Errorf("at least one skill id is required")
+	}
+	var result *storage.SkillGroup
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		grp, err := ensureExistingGroupLocked(index, normGroup)
+		if err != nil {
+			return err
+		}
+		for _, id := range cleanIDs {
+			entry, ok := index.Skills[id]
+			if !ok {
+				return fmt.Errorf("skill %q not found", id)
+			}
+			if entry.NormalizedGroup() == normGroup {
+				return fmt.Errorf("skill %q has primary group %q (use 'senv skill edit %s --group <new>' to move primary group)", id, normGroup, id)
+			}
+			removeMemberFromGroup(&grp, id)
+		}
+		index.Groups[normGroup] = grp
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		saved := index.Groups[normGroup]
+		result = &saved
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// SetGroupMembers 整体替换指定分组的额外成员列表（空切片表示清空额外成员；主归属成员保持不变）。
+func (m *Manager) SetGroupMembers(group string, ids []string) (*storage.SkillGroup, error) {
+	normGroup, err := storage.ValidateSkillGroup(group)
+	if err != nil {
+		return nil, err
+	}
+	cleanIDs, err := normalizeSkillIDList(ids)
+	if err != nil {
+		return nil, err
+	}
+	var result *storage.SkillGroup
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		grp, err := ensureExistingGroupLocked(index, normGroup)
+		if err != nil {
+			return err
+		}
+		var next []string
+		for _, id := range cleanIDs {
+			entry, ok := index.Skills[id]
+			if !ok {
+				return fmt.Errorf("skill %q not found", id)
+			}
+			if entry.NormalizedGroup() != normGroup {
+				next = append(next, id)
+			}
+		}
+		sort.Strings(next)
+		if len(next) == 0 {
+			next = nil
+		}
+		grp.Skills = next
+		index.Groups[normGroup] = grp
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		saved := index.Groups[normGroup]
+		result = &saved
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// SetSkillExtraGroups 以 skill 为视角整体设定其所属的额外自定义分组列表。
+func (m *Manager) SetSkillExtraGroups(id string, groups []string) ([]string, error) {
+	if err := storage.ValidateSkillID(id); err != nil {
+		return nil, err
+	}
+	cleanGroups, err := normalizeSkillGroupList(groups)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	err = m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		entry, ok := index.Skills[id]
+		if !ok {
+			return fmt.Errorf("skill %q not found", id)
+		}
+		want := make(map[string]bool, len(cleanGroups))
+		for _, g := range cleanGroups {
+			if g == entry.NormalizedGroup() {
+				continue
+			}
+			if _, err := ensureExistingGroupLocked(index, g); err != nil {
+				return err
+			}
+			want[g] = true
+		}
+		for name, grp := range index.Groups {
+			if want[name] {
+				addMemberToGroup(&grp, id)
+			} else {
+				removeMemberFromGroup(&grp, id)
+			}
+			index.Groups[name] = grp
+		}
+		for g := range want {
+			if _, ok := index.Groups[g]; !ok {
+				grp := storage.SkillGroup{Name: g}
+				addMemberToGroup(&grp, id)
+				index.Groups[g] = grp
+			}
+		}
+		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+			return fmt.Errorf("failed to save skill index: %w", err)
+		}
+		out = index.SkillExtraGroups(id)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RequireGroupsExist 校验给定分组列表合法且在索引中全部存在。
+func (m *Manager) RequireGroupsExist(groups []string) error {
+	clean, err := normalizeSkillGroupList(groups)
+	if err != nil {
+		return err
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	key, err := m.cryptoKey()
+	if err != nil {
+		return err
+	}
+	index, err := m.storage.LoadSkillIndexWithKey(key)
+	if err != nil {
+		return fmt.Errorf("failed to load skill index: %w", err)
+	}
+	for _, g := range clean {
+		if !index.HasGroup(g) {
+			return fmt.Errorf("skill group %q not found", g)
+		}
+	}
+	return nil
+}
+
 // ListWithPolicy 返回按 id 排序的 skill 及其生效安装策略。
 func (m *Manager) ListWithPolicy(filter ListFilter) ([]ListedSkill, map[string]storage.SkillGroup, error) {
-	if filter.Group != "" {
-		if _, err := storage.ValidateSkillGroup(filter.Group); err != nil {
-			return nil, nil, err
-		}
+	filterGroups, err := combineFilterGroups(filter.Group, filter.Groups)
+	if err != nil {
+		return nil, nil, err
 	}
 	if filter.Scope != "" {
 		s, err := storage.ValidateSkillInstallScope(filter.Scope)
@@ -1262,8 +1676,17 @@ func (m *Manager) ListWithPolicy(filter ListFilter) ([]ListedSkill, map[string]s
 	}
 	out := make([]ListedSkill, 0, len(index.Skills))
 	for _, entry := range index.Skills {
-		if filter.Group != "" && entry.NormalizedGroup() != filter.Group {
-			continue
+		if len(filterGroups) > 0 {
+			matched := false
+			for _, g := range filterGroups {
+				if index.SkillInGroup(entry.ID, g) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
 		}
 		policy := index.EffectivePolicy(entry)
 		if filter.DefaultOnly && !policy.DefaultInstall {
@@ -1272,16 +1695,22 @@ func (m *Manager) ListWithPolicy(filter ListFilter) ([]ListedSkill, map[string]s
 		if filter.Scope != "" && policy.InstallScope != filter.Scope {
 			continue
 		}
-		out = append(out, ListedSkill{Entry: entry, Policy: policy})
+		out = append(out, ListedSkill{
+			Entry:       entry,
+			Policy:      policy,
+			ExtraGroups: index.SkillExtraGroups(entry.ID),
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Entry.ID < out[j].Entry.ID })
 	return out, index.Groups, nil
 }
 
-// List 返回按 id 排序的 skill 元数据；group 非空时只返回该分组。
+// List 返回按 id 排序的 skill 元数据；group 非空时只返回属于该分组（主归属或额外成员）的条目。
 func (m *Manager) List(group string) ([]storage.SkillEntry, error) {
 	if group != "" {
-		if _, err := storage.ValidateSkillGroup(group); err != nil {
+		var err error
+		group, err = storage.ValidateSkillGroup(group)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -1295,7 +1724,7 @@ func (m *Manager) List(group string) ([]storage.SkillEntry, error) {
 	}
 	entries := make([]storage.SkillEntry, 0, len(index.Skills))
 	for _, entry := range index.Skills {
-		if group != "" && entry.NormalizedGroup() != group {
+		if group != "" && !index.SkillInGroup(entry.ID, group) {
 			continue
 		}
 		entries = append(entries, entry)
@@ -1328,6 +1757,7 @@ func (m *Manager) Get(id string) (*storage.SkillEntry, error) {
 type Detail struct {
 	Entry          storage.SkillEntry
 	Policy         storage.SkillEffectivePolicy
+	ExtraGroups    []string
 	DisplayVersion string // 实际展示的版本（为空表示存量无版本）
 	Entries        []Entry
 	// ArchiveSize 是入库归档明文字节数（gzip 归档为压缩后大小）。
@@ -1340,22 +1770,27 @@ type Detail struct {
 
 // GetWithPolicy 返回单个 skill 的索引元数据与生效安装策略。
 func (m *Manager) GetWithPolicy(id string) (*storage.SkillEntry, storage.SkillEffectivePolicy, error) {
+	entry, policy, _, err := m.getWithPolicyAndGroups(id)
+	return entry, policy, err
+}
+
+func (m *Manager) getWithPolicyAndGroups(id string) (*storage.SkillEntry, storage.SkillEffectivePolicy, []string, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
-		return nil, storage.SkillEffectivePolicy{}, err
+		return nil, storage.SkillEffectivePolicy{}, nil, err
 	}
 	key, err := m.cryptoKey()
 	if err != nil {
-		return nil, storage.SkillEffectivePolicy{}, err
+		return nil, storage.SkillEffectivePolicy{}, nil, err
 	}
 	index, err := m.storage.LoadSkillIndexWithKey(key)
 	if err != nil {
-		return nil, storage.SkillEffectivePolicy{}, fmt.Errorf("failed to load skill index: %w", err)
+		return nil, storage.SkillEffectivePolicy{}, nil, fmt.Errorf("failed to load skill index: %w", err)
 	}
 	entry, ok := index.Skills[id]
 	if !ok {
-		return nil, storage.SkillEffectivePolicy{}, fmt.Errorf("skill %q not found", id)
+		return nil, storage.SkillEffectivePolicy{}, nil, fmt.Errorf("skill %q not found", id)
 	}
-	return &entry, index.EffectivePolicy(entry), nil
+	return &entry, index.EffectivePolicy(entry), index.SkillExtraGroups(id), nil
 }
 
 // Show 解密并校验 skill 当前活跃归档，返回元数据与文件清单。不返回任何文件内容。
@@ -1365,7 +1800,7 @@ func (m *Manager) Show(id string) (*Detail, error) {
 
 // ShowVersion 解密并校验 skill 指定版本（为空时取当前活跃版）归档，返回元数据与文件清单。
 func (m *Manager) ShowVersion(id, version string) (*Detail, error) {
-	entry, policy, err := m.GetWithPolicy(id)
+	entry, policy, extraGroups, err := m.getWithPolicyAndGroups(id)
 	if err != nil {
 		return nil, err
 	}
@@ -1380,6 +1815,7 @@ func (m *Manager) ShowVersion(id, version string) (*Detail, error) {
 	return &Detail{
 		Entry:            *entry,
 		Policy:           policy,
+		ExtraGroups:      extraGroups,
 		DisplayVersion:   displayVer,
 		Entries:          a.Entries,
 		ArchiveSize:      len(archive),
@@ -1568,6 +2004,11 @@ func (m *Manager) Remove(id string) error {
 			return fmt.Errorf("skill %q not found", id)
 		}
 		delete(index.Skills, id)
+		for gName, grp := range index.Groups {
+			if removeMemberFromGroup(&grp, id) {
+				index.Groups[gName] = grp
+			}
+		}
 		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
 			return fmt.Errorf("failed to save skill index: %w", err)
 		}
@@ -1581,4 +2022,110 @@ func (m *Manager) Remove(id string) error {
 		}
 		return nil
 	})
+}
+
+func normalizeSkillGroupList(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			norm, err := storage.ValidateSkillGroup(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		}
+	}
+	return out, nil
+}
+
+func normalizeSkillIDList(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if err := storage.ValidateSkillID(trimmed); err != nil {
+				return nil, err
+			}
+			if !seen[trimmed] {
+				seen[trimmed] = true
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out, nil
+}
+
+func combineFilterGroups(single string, multi []string) ([]string, error) {
+	var raw []string
+	if strings.TrimSpace(single) != "" {
+		raw = append(raw, single)
+	}
+	raw = append(raw, multi...)
+	return normalizeSkillGroupList(raw)
+}
+
+func ensureExistingGroupLocked(index *storage.SkillIndex, group string) (storage.SkillGroup, error) {
+	if !index.HasGroup(group) {
+		return storage.SkillGroup{}, fmt.Errorf("skill group %q not found (create it first with 'senv skill group add %s --description \"...\"')", group, group)
+	}
+	if index.Groups == nil {
+		index.Groups = make(map[string]storage.SkillGroup)
+	}
+	grp, ok := index.Groups[group]
+	if !ok {
+		grp = storage.SkillGroup{Name: group}
+	}
+	return grp, nil
+}
+
+func addMemberToGroup(grp *storage.SkillGroup, id string) bool {
+	for _, existing := range grp.Skills {
+		if existing == id {
+			return false
+		}
+	}
+	grp.Skills = append(grp.Skills, id)
+	sort.Strings(grp.Skills)
+	return true
+}
+
+func removeMemberFromGroup(grp *storage.SkillGroup, id string) bool {
+	if len(grp.Skills) == 0 {
+		return false
+	}
+	var kept []string
+	removed := false
+	for _, existing := range grp.Skills {
+		if existing == id {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !removed {
+		return false
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	grp.Skills = kept
+	return true
 }

@@ -25,10 +25,12 @@ type skillTab struct {
 	loadErr       string
 	warning       string
 
-	entries   []storage.SkillEntry
-	groupMeta []skill.GroupSummary
-	groups    []skillGroupRow
-	status    []skillTargetStatus
+	entries      []storage.SkillEntry
+	groupMeta    []skill.GroupSummary
+	extraGroups  map[string][]string
+	groupMembers map[string]map[string]bool
+	groups       []skillGroupRow
+	status       []skillTargetStatus
 
 	groupIndex  int
 	skillIndex  int
@@ -43,12 +45,22 @@ type skillTab struct {
 	form       *form
 	formSubmit func(values map[string]string) tea.Cmd
 
-	mode        skillMode
-	pendingID   string
-	planKind    string // "apply" | "unapply"
-	planItems   []skill.PlanItem
-	planAll     bool   // true = 全部目标根；false = 仅当前右栏目标
-	planVersion string // 非空 = 按指定版本快照 apply
+	mode             skillMode
+	pendingID        string
+	pendingGroup     string
+	pendingExtraCnt  int
+	planKind         string // "apply" | "unapply"
+	planGroup        string // 非空表示整组批量计划
+	planItems        []skill.PlanItem
+	planEntries      []skillPlanEntry
+	planAll          bool   // true = 全部目标根；false = 仅当前右栏目标
+	planVersion      string // 非空 = 按指定版本快照 apply
+	pickerTitle      string
+	pickerTarget     string
+	pickerOptions    []string
+	pickerLocked     map[string]bool
+	pickerSelected   map[string]bool
+	pickerCursor     int
 
 	versionsID     string
 	versionsActive string
@@ -65,6 +77,13 @@ type skillTab struct {
 	pullFilter     []string
 }
 
+type skillPlanEntry struct {
+	ID        string
+	Version   string
+	ExtraInfo string
+	Items     []skill.PlanItem
+}
+
 type skillMode int
 
 const (
@@ -74,6 +93,9 @@ const (
 	skillModeVersions
 	skillModeUpstreams
 	skillModePullPlan
+	skillModeGroupDelete
+	skillModeGroupMembers
+	skillModeSkillGroups
 )
 
 // skillPane 是三栏焦点。零值是分组侧栏，和 Env 打开时停在 All 一致。
@@ -106,14 +128,16 @@ type skillTargetStatus struct {
 }
 
 type skillLoadedMsg struct {
-	entries []storage.SkillEntry
-	groups  []skill.GroupSummary
-	err     error
+	entries     []storage.SkillEntry
+	groups      []skill.GroupSummary
+	extraGroups map[string][]string
+	err         error
 }
 
 type skillReloadMsg struct {
 	toast string
 	id    string
+	group string
 	warn  bool
 }
 
@@ -131,6 +155,14 @@ func newSkillTab(mgr Managers) *skillTab {
 
 func (t *skillTab) Title() string { return "Skill" }
 
+func (t *skillTab) isRealGroupFocus() bool {
+	if t.focus != skillPaneGroup {
+		return false
+	}
+	row, ok := t.currentGroupRow()
+	return ok && !row.isAll
+}
+
 func (t *skillTab) Bindings() []KeyAction {
 	if t.detail != nil {
 		return detailBindings()
@@ -142,7 +174,7 @@ func (t *skillTab) Bindings() []KeyAction {
 		return filterBindings(true)
 	}
 	switch t.mode {
-	case skillModeDelete:
+	case skillModeDelete, skillModeGroupDelete:
 		return confirmBindings()
 	case skillModePlan:
 		return []KeyAction{
@@ -176,12 +208,43 @@ func (t *skillTab) Bindings() []KeyAction {
 			{[]string{"p"}, "pull selected", grpItem, false},
 			{[]string{"esc"}, "close", grpConfirm, false},
 		}
+	case skillModeGroupMembers, skillModeSkillGroups:
+		return []KeyAction{
+			actUp, actDown,
+			{[]string{"space"}, "toggle", grpWizard, false},
+			{[]string{"a"}, "toggle all", grpWizard, false},
+			{[]string{"enter"}, "save", grpConfirm, false},
+			{[]string{"esc"}, "cancel", grpConfirm, false},
+		}
+	}
+	if t.isRealGroupFocus() {
+		return append(navBindings(true),
+			KeyAction{[]string{"+"}, "new group", grpGroup, false},
+			KeyAction{[]string{"e"}, "edit group", grpGroup, false},
+			KeyAction{[]string{"d"}, "delete group", grpGroup, false},
+			KeyAction{[]string{"enter"}, "view group", grpGroup, false},
+			KeyAction{[]string{"m"}, "members", grpGroup, false},
+			KeyAction{[]string{"x"}, "apply group", grpGroup, false},
+			KeyAction{[]string{"X"}, "apply group all", grpGroup, false},
+			KeyAction{[]string{"u"}, "unapply group", grpGroup, false},
+			KeyAction{[]string{"U"}, "unapply group all", grpGroup, false},
+			KeyAction{[]string{"s"}, "scope", grpItem, false},
+			KeyAction{[]string{"n"}, "new skill", grpItem, true},
+			KeyAction{[]string{"v"}, "versions", grpItem, true},
+			KeyAction{[]string{"c"}, "check upstream", grpItem, true},
+			KeyAction{[]string{"C"}, "check all upstreams", grpItem, true},
+			KeyAction{[]string{"p"}, "pull upstream", grpItem, true},
+			actFilter,
+			actRefresh,
+		)
 	}
 	return append(navBindings(true),
 		actNew,
 		actEdit,
 		actDelete,
 		actDetail,
+		KeyAction{[]string{"t"}, "groups", grpItem, false},
+		KeyAction{[]string{"+"}, "new group", grpGroup, false},
 		KeyAction{[]string{"v"}, "versions", grpItem, false},
 		KeyAction{[]string{"m"}, "upstreams", grpItem, false},
 		KeyAction{[]string{"c"}, "check upstream", grpItem, false},
@@ -200,7 +263,8 @@ func (t *skillTab) Bindings() []KeyAction {
 func (t *skillTab) InputMode() bool {
 	return t.form != nil || t.filterBox.Active() || t.detail != nil ||
 		t.mode == skillModeDelete || t.mode == skillModePlan || t.mode == skillModeVersions ||
-		t.mode == skillModeUpstreams || t.mode == skillModePullPlan
+		t.mode == skillModeUpstreams || t.mode == skillModePullPlan ||
+		t.mode == skillModeGroupDelete || t.mode == skillModeGroupMembers || t.mode == skillModeSkillGroups
 }
 
 func (t *skillTab) SetSize(width, height int) {
@@ -236,10 +300,18 @@ func (t *skillTab) load() tea.Cmd {
 			st.End(true)
 			return skillLoadedMsg{}
 		}
-		entries, err := t.mgr.Skill.List("")
+		listed, _, err := t.mgr.Skill.ListWithPolicy(skill.ListFilter{})
 		if err != nil {
 			st.End(false)
 			return skillLoadedMsg{err: err}
+		}
+		entries := make([]storage.SkillEntry, 0, len(listed))
+		extraGroups := make(map[string][]string, len(listed))
+		for _, it := range listed {
+			entries = append(entries, it.Entry)
+			if len(it.ExtraGroups) > 0 {
+				extraGroups[it.Entry.ID] = it.ExtraGroups
+			}
 		}
 		groups, err := t.mgr.Skill.ListGroups()
 		if err != nil {
@@ -247,7 +319,7 @@ func (t *skillTab) load() tea.Cmd {
 			return skillLoadedMsg{err: err}
 		}
 		st.With("skills", len(entries), "groups", len(groups)).End(true)
-		return skillLoadedMsg{entries: entries, groups: groups}
+		return skillLoadedMsg{entries: entries, groups: groups, extraGroups: extraGroups}
 	}
 }
 
@@ -366,7 +438,7 @@ func (t *skillTab) entryMatchesFilter(e storage.SkillEntry) bool {
 	if term == "" {
 		return true
 	}
-	hay := strings.ToLower(e.ID + " " + e.NormalizedGroup() + " " + e.Description + " " + e.Upstream)
+	hay := strings.ToLower(e.ID + " " + e.NormalizedGroup() + " " + strings.Join(t.extraGroups[e.ID], " ") + " " + e.Description + " " + e.Upstream)
 	return strings.Contains(hay, term)
 }
 
@@ -385,13 +457,25 @@ func (t *skillTab) selectedGroupName() string {
 }
 
 // rebuildGroups 用已登记分组和条目上的分组名重建侧栏，计数只含当前过滤命中的条目。
-// 已选分组名在重建后保留；第一次打开落在 All。
+// All 计唯一命中条目数；已选分组名在重建后保留；第一次打开落在 All。
 func (t *skillTab) rebuildGroups() {
 	selected := t.selectedGroupName()
 	counts := map[string]int{}
+	total := 0
 	for _, e := range t.entries {
-		if t.entryMatchesFilter(e) {
-			counts[e.NormalizedGroup()]++
+		if !t.entryMatchesFilter(e) {
+			continue
+		}
+		total++
+		seenGrp := map[string]bool{}
+		primary := e.NormalizedGroup()
+		counts[primary]++
+		seenGrp[primary] = true
+		for _, g := range t.extraGroups[e.ID] {
+			if !seenGrp[g] {
+				counts[g]++
+				seenGrp[g] = true
+			}
 		}
 	}
 	rows := make([]skillGroupRow, 0, len(t.groupMeta)+1)
@@ -418,10 +502,6 @@ func (t *skillTab) rebuildGroups() {
 	for _, name := range extra {
 		rows = append(rows, skillGroupRow{name: name, count: counts[name]})
 	}
-	total := 0
-	for _, row := range rows {
-		total += row.count
-	}
 	t.groups = append([]skillGroupRow{{name: skillAllLabel, isAll: true, count: total}}, rows...)
 	t.groupIndex = 0
 	for i, g := range t.groups {
@@ -445,7 +525,7 @@ func (t *skillTab) visibleEntriesFrom(entries []storage.SkillEntry) []storage.Sk
 	}
 	out := make([]storage.SkillEntry, 0, len(entries))
 	for _, e := range entries {
-		if group != "" && e.NormalizedGroup() != group {
+		if group != "" && e.NormalizedGroup() != group && !t.groupMembers[group][e.ID] {
 			continue
 		}
 		if !t.entryMatchesFilter(e) {
@@ -454,9 +534,11 @@ func (t *skillTab) visibleEntriesFrom(entries []storage.SkillEntry) []storage.Sk
 		out = append(out, e)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		gi, gj := out[i].NormalizedGroup(), out[j].NormalizedGroup()
-		if gi != gj {
-			return gi < gj
+		if group == "" {
+			gi, gj := out[i].NormalizedGroup(), out[j].NormalizedGroup()
+			if gi != gj {
+				return gi < gj
+			}
 		}
 		return out[i].ID < out[j].ID
 	})
@@ -535,13 +617,26 @@ func (t *skillTab) selectedRoots(all bool) []string {
 	return []string{t.status[idx].Root}
 }
 
-type skillJumpMsg struct{ id string }
+type skillJumpMsg struct {
+	id    string
+	group string
+}
 
 func (t *skillTab) cancelMode() {
 	t.mode = skillModeNormal
 	t.planItems = nil
+	t.planEntries = nil
+	t.planGroup = ""
 	t.pendingID = ""
+	t.pendingGroup = ""
+	t.pendingExtraCnt = 0
 	t.planVersion = ""
+	t.pickerTitle = ""
+	t.pickerTarget = ""
+	t.pickerOptions = nil
+	t.pickerLocked = nil
+	t.pickerSelected = nil
+	t.pickerCursor = 0
 	t.versionsID = ""
 	t.versionsActive = ""
 	t.versionsList = nil
@@ -602,12 +697,29 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 			t.loadErr = msg.err.Error()
 			t.entries = nil
 			t.groupMeta = nil
+			t.extraGroups = nil
+			t.groupMembers = nil
 			t.groups = nil
 			t.status = nil
 			return t, nil
 		}
 		t.entries = msg.entries
 		t.groupMeta = msg.groups
+		t.extraGroups = msg.extraGroups
+		t.groupMembers = map[string]map[string]bool{}
+		for _, e := range t.entries {
+			p := e.NormalizedGroup()
+			if t.groupMembers[p] == nil {
+				t.groupMembers[p] = map[string]bool{}
+			}
+			t.groupMembers[p][e.ID] = true
+			for _, eg := range t.extraGroups[e.ID] {
+				if t.groupMembers[eg] == nil {
+					t.groupMembers[eg] = map[string]bool{}
+				}
+				t.groupMembers[eg][e.ID] = true
+			}
+		}
 		t.rebuildGroups()
 		t.clampLeft()
 		t.syncStatus()
@@ -627,13 +739,25 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 				batch = append([]tea.Cmd{okToast(msg.toast)}, batch...)
 			}
 		}
-		if msg.id != "" {
-			batch = append(batch, func() tea.Msg { return skillJumpMsg{id: msg.id} })
+		if msg.id != "" || msg.group != "" {
+			batch = append(batch, func() tea.Msg { return skillJumpMsg{id: msg.id, group: msg.group} })
 		}
 		return t, tea.Batch(batch...)
 	case skillJumpMsg:
 		t.filterBox.Clear()
 		t.rebuildGroups()
+		if msg.group != "" {
+			for i, g := range t.groups {
+				if !g.isAll && g.name == msg.group {
+					t.groupIndex = i
+					t.skillIndex = 0
+					t.focus = skillPaneGroup
+					break
+				}
+			}
+			t.syncStatus()
+			return t, nil
+		}
 		var target *storage.SkillEntry
 		for i := range t.entries {
 			if t.entries[i].ID == msg.id {
@@ -675,6 +799,8 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 		switch t.mode {
 		case skillModeDelete:
 			return t.handleDeleteKey(msg.String())
+		case skillModeGroupDelete:
+			return t.handleGroupDeleteKey(msg.String())
 		case skillModePlan:
 			return t.handlePlanKey(msg.String())
 		case skillModePullPlan:
@@ -683,6 +809,8 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 			return t.handleVersionsKey(msg.String())
 		case skillModeUpstreams:
 			return t.handleUpstreamsKey(msg.String())
+		case skillModeGroupMembers, skillModeSkillGroups:
+			return t.handlePickerKey(msg.String())
 		}
 		return t.handleKey(msg)
 	}
@@ -717,17 +845,36 @@ func (t *skillTab) handleKey(msg tea.KeyMsg) (Tab, tea.Cmd) {
 		}
 	case "ctrl+r":
 		return t, t.load()
+	case "+":
+		return t.enterAddGroupForm()
 	case "n":
 		return t.enterAddForm()
 	case "e":
+		if t.isRealGroupFocus() {
+			return t.enterEditGroupForm(t.selectedGroupName())
+		}
 		return t.enterEditForm()
 	case "d":
+		if t.isRealGroupFocus() {
+			return t.enterDeleteGroup(t.selectedGroupName())
+		}
 		return t.enterDelete()
 	case "enter":
+		if t.isRealGroupFocus() {
+			return t.openGroupDetail(t.selectedGroupName())
+		}
 		return t.openDetail()
+	case "t":
+		if t.isRealGroupFocus() {
+			return t, warnToast("press m to manage members of this group, or move to skill pane for t")
+		}
+		return t.enterSkillGroupsPicker()
 	case "v":
 		return t.enterVersions()
 	case "m":
+		if t.isRealGroupFocus() {
+			return t.enterGroupMembersPicker(t.selectedGroupName())
+		}
 		return t.enterUpstreams()
 	case "c":
 		return t.triggerCheckUpstream(false, false, nil)
@@ -743,12 +890,24 @@ func (t *skillTab) handleKey(msg tea.KeyMsg) (Tab, tea.Cmd) {
 		}
 		t.syncStatus()
 	case "x":
+		if t.isRealGroupFocus() {
+			return t.enterGroupPlan("apply", false, t.selectedGroupName())
+		}
 		return t.enterPlan("apply", false)
 	case "X":
+		if t.isRealGroupFocus() {
+			return t.enterGroupPlan("apply", true, t.selectedGroupName())
+		}
 		return t.enterPlan("apply", true)
 	case "u":
+		if t.isRealGroupFocus() {
+			return t.enterGroupPlan("unapply", false, t.selectedGroupName())
+		}
 		return t.enterPlan("unapply", false)
 	case "U":
+		if t.isRealGroupFocus() {
+			return t.enterGroupPlan("unapply", true, t.selectedGroupName())
+		}
 		return t.enterPlan("unapply", true)
 	}
 	return t, nil
@@ -1344,6 +1503,9 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 		"id: " + detail.Entry.ID,
 		"group: " + detail.Entry.NormalizedGroup(),
 	}
+	if len(detail.ExtraGroups) > 0 {
+		lines = append(lines, "extra groups: "+strings.Join(detail.ExtraGroups, ", "))
+	}
 	if detail.DisplayVersion != "" {
 		lines = append(lines, "version: "+detail.DisplayVersion+" (active)")
 	}
@@ -1492,6 +1654,428 @@ func (t *skillTab) handleVersionsKey(key string) (Tab, tea.Cmd) {
 	return t, nil
 }
 
+func (t *skillTab) enterAddGroupForm() (Tab, tea.Cmd) {
+	t.form = newForm("new skill group",
+		formField{key: "name", label: "name", kind: formText, placeholder: "e.g. work",
+			validate: func(v string) error {
+				trimmed := strings.TrimSpace(v)
+				if trimmed == "" {
+					return fmt.Errorf("group name is required")
+				}
+				_, err := storage.ValidateSkillGroup(trimmed)
+				return err
+			}},
+		formField{key: "description", label: "description", kind: formText, placeholder: "required",
+			validate: func(v string) error {
+				if strings.TrimSpace(v) == "" {
+					return fmt.Errorf("description is required")
+				}
+				_, err := storage.ValidateDescription(v, true)
+				return err
+			}},
+		formField{key: "default_install", label: "default install", kind: formEnum,
+			options: []string{"inherit", "true", "false"}, value: "inherit"},
+		formField{key: "scope", label: "install scope", kind: formEnum,
+			options: []string{"inherit", storage.SkillScopeGlobal, storage.SkillScopeProject}, value: "inherit"},
+		formField{key: "install_path", label: "install path", kind: formText, optional: true,
+			placeholder: "~/dir (project only)",
+			visible:     func(vals map[string]string) bool { return vals["scope"] == storage.SkillScopeProject },
+			validate: func(v string) error {
+				if strings.TrimSpace(v) == "" {
+					return nil
+				}
+				_, err := storage.ValidateSkillInstallPath(v)
+				return err
+			}},
+		formField{key: "targets", label: "targets", kind: formEnum,
+			options: []string{"inherit", "all", storage.SkillTargetAgents, storage.SkillTargetClaude}, value: "inherit"},
+	)
+	t.form.SetSize(t.width, t.height)
+	mgrs := t.mgr
+	t.formSubmit = func(values map[string]string) tea.Cmd {
+		name := strings.TrimSpace(values["name"])
+		desc := values["description"]
+		defPtr, _ := parseSkillTriState(values["default_install"])
+		scope := skillFormScope(values["scope"])
+		installPath := ""
+		if scope == storage.SkillScopeProject {
+			installPath = strings.TrimSpace(values["install_path"])
+		}
+		targets := skillFormTargets(values["targets"])
+		return func() tea.Msg {
+			if mgrs.Skill == nil {
+				return skillReloadMsg{toast: "skill manager unavailable", warn: true}
+			}
+			grp, err := mgrs.Skill.AddGroup(skill.GroupOptions{
+				Name:           name,
+				Description:    desc,
+				DefaultInstall: defPtr,
+				InstallScope:   scope,
+				InstallPath:    installPath,
+				Targets:        targets,
+			})
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+name, false, "group add failed")
+				return skillReloadMsg{toast: err.Error(), warn: true}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+grp.Name, true, "group add")
+			return skillReloadMsg{toast: "added group " + grp.Name, group: grp.Name}
+		}
+	}
+	return t, nil
+}
+
+func (t *skillTab) enterEditGroupForm(name string) (Tab, tea.Cmd) {
+	if t.mgr.Skill == nil {
+		return t, warnToast("skill manager unavailable")
+	}
+	detail, err := t.mgr.Skill.GetGroup(name)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	defVal := "inherit"
+	if detail.Group.DefaultInstall != nil {
+		if *detail.Group.DefaultInstall {
+			defVal = "true"
+		} else {
+			defVal = "false"
+		}
+	}
+	scopeVal := "inherit"
+	if detail.Group.InstallScope != "" {
+		scopeVal = detail.Group.InstallScope
+	}
+	targetsVal := "inherit"
+	switch len(detail.Group.Targets) {
+	case 2:
+		targetsVal = "all"
+	case 1:
+		targetsVal = detail.Group.Targets[0]
+	}
+	t.form = newForm("edit group · "+name,
+		optionalDescriptionField(detail.Group.Description),
+		formField{key: "default_install", label: "default install", kind: formEnum,
+			options: []string{"inherit", "true", "false"}, value: defVal},
+		formField{key: "scope", label: "install scope", kind: formEnum,
+			options: []string{"inherit", storage.SkillScopeGlobal, storage.SkillScopeProject}, value: scopeVal},
+		formField{key: "install_path", label: "install path", kind: formText, optional: true,
+			value:       detail.Group.InstallPath,
+			placeholder: "~/dir (project only)",
+			visible:     func(vals map[string]string) bool { return vals["scope"] == storage.SkillScopeProject },
+			validate: func(v string) error {
+				if strings.TrimSpace(v) == "" {
+					return nil
+				}
+				_, err := storage.ValidateSkillInstallPath(v)
+				return err
+			}},
+		formField{key: "targets", label: "targets", kind: formEnum,
+			options: []string{"inherit", "all", storage.SkillTargetAgents, storage.SkillTargetClaude}, value: targetsVal},
+	)
+	t.form.SetSize(t.width, t.height)
+	mgrs := t.mgr
+	t.formSubmit = func(values map[string]string) tea.Cmd {
+		desc := values["description"]
+		defPtr, _ := parseSkillTriState(values["default_install"])
+		scope := skillFormScope(values["scope"])
+		installPath := ""
+		if scope == storage.SkillScopeProject {
+			installPath = strings.TrimSpace(values["install_path"])
+		}
+		targets := skillFormTargets(values["targets"])
+		return func() tea.Msg {
+			grp, err := mgrs.Skill.EditGroup(skill.GroupEditOptions{
+				Name:              name,
+				Description:       &desc,
+				DefaultInstallSet: true,
+				DefaultInstall:    defPtr,
+				InstallScopeSet:   true,
+				InstallScope:      scope,
+				InstallPathSet:    true,
+				InstallPath:       installPath,
+				TargetsSet:        true,
+				Targets:           targets,
+			})
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+name, false, "group edit failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, group: name}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+grp.Name, true, "group edit")
+			return skillReloadMsg{toast: "updated group " + grp.Name, group: grp.Name}
+		}
+	}
+	return t, nil
+}
+
+func parseSkillTriState(raw string) (*bool, bool) {
+	switch raw {
+	case "true":
+		v := true
+		return &v, true
+	case "false":
+		v := false
+		return &v, true
+	default:
+		return nil, false
+	}
+}
+
+func skillFormScope(raw string) string {
+	if raw == storage.SkillScopeGlobal || raw == storage.SkillScopeProject {
+		return raw
+	}
+	return ""
+}
+
+func skillFormTargets(raw string) []string {
+	switch raw {
+	case "all", storage.SkillTargetAgents, storage.SkillTargetClaude:
+		return []string{raw}
+	default:
+		return nil
+	}
+}
+
+func (t *skillTab) openGroupDetail(name string) (Tab, tea.Cmd) {
+	if t.mgr.Skill == nil {
+		return t, warnToast("skill manager unavailable")
+	}
+	detail, err := t.mgr.Skill.GetGroup(name)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	lines := []string{
+		"group: " + detail.Group.Name,
+		"description: " + orDash(detail.Group.Description),
+	}
+	if detail.Group.DefaultInstall != nil {
+		lines = append(lines, fmt.Sprintf("default_install: %t", *detail.Group.DefaultInstall))
+	} else {
+		lines = append(lines, "default_install: inherit (false)")
+	}
+	if detail.Group.InstallScope != "" {
+		loc := detail.Group.InstallScope
+		if detail.Group.InstallScope == storage.SkillScopeProject && detail.Group.InstallPath != "" {
+			loc += ":" + detail.Group.InstallPath
+		}
+		lines = append(lines, "install_scope: "+loc)
+	} else {
+		lines = append(lines, "install_scope: inherit (global)")
+	}
+	if len(detail.Group.Targets) > 0 {
+		lines = append(lines, "targets: "+strings.Join(detail.Group.Targets, ", "))
+	} else {
+		lines = append(lines, "targets: inherit (agents, claude)")
+	}
+	lines = append(lines, fmt.Sprintf("members (%d: %d primary, %d extra):", len(detail.Members), detail.PrimaryCount, detail.ExtraCount))
+	for _, m := range detail.Members {
+		role := "primary"
+		if !m.Primary {
+			role = "extra; primary: " + m.Entry.NormalizedGroup()
+		}
+		label := m.Entry.ID
+		if m.Entry.CurrentVersion != "" {
+			label += "@" + m.Entry.CurrentVersion
+		}
+		lines = append(lines, fmt.Sprintf("  - %s [%s]", label, role))
+	}
+	t.detail = newDetailOverlay("Group "+name, lines)
+	t.detail.SetSize(t.width, t.height)
+	return t, nil
+}
+
+func (t *skillTab) enterDeleteGroup(name string) (Tab, tea.Cmd) {
+	if name == storage.SkillDefaultGroup {
+		return t, warnToast("cannot delete built-in group default")
+	}
+	if t.mgr.Skill == nil {
+		return t, warnToast("skill manager unavailable")
+	}
+	detail, err := t.mgr.Skill.GetGroup(name)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	if detail.PrimaryCount > 0 {
+		return t, warnToast(fmt.Sprintf("group %s has %d primary skill(s); move them before deleting", name, detail.PrimaryCount))
+	}
+	t.pendingGroup = name
+	t.pendingExtraCnt = detail.ExtraCount
+	t.mode = skillModeGroupDelete
+	return t, nil
+}
+
+func (t *skillTab) handleGroupDeleteKey(key string) (Tab, tea.Cmd) {
+	switch key {
+	case "esc", "n":
+		t.cancelMode()
+		return t, nil
+	case "enter", "y":
+		name := t.pendingGroup
+		t.cancelMode()
+		mgrs := t.mgr
+		return t, func() tea.Msg {
+			if err := mgrs.Skill.DeleteGroupWithOptions(name, true); err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+name, false, "group delete failed")
+				return skillReloadMsg{toast: err.Error(), warn: true}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+name, true, "group delete")
+			return skillReloadMsg{toast: "deleted group " + name + " (skills kept)"}
+		}
+	}
+	return t, nil
+}
+
+func (t *skillTab) enterGroupMembersPicker(groupName string) (Tab, tea.Cmd) {
+	if t.mgr.Skill == nil {
+		return t, warnToast("skill manager unavailable")
+	}
+	if len(t.entries) == 0 {
+		return t, warnToast("no skills in vault")
+	}
+	detail, err := t.mgr.Skill.GetGroup(groupName)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	options := make([]string, 0, len(t.entries))
+	for _, e := range t.entries {
+		options = append(options, e.ID)
+	}
+	sort.Strings(options)
+	locked := map[string]bool{}
+	selected := map[string]bool{}
+	for _, m := range detail.Members {
+		if m.Primary {
+			locked[m.Entry.ID] = true
+		} else {
+			selected[m.Entry.ID] = true
+		}
+	}
+	t.pickerTitle = "members · " + groupName
+	t.pickerTarget = groupName
+	t.pickerOptions = options
+	t.pickerLocked = locked
+	t.pickerSelected = selected
+	t.pickerCursor = 0
+	t.mode = skillModeGroupMembers
+	return t, nil
+}
+
+func (t *skillTab) enterSkillGroupsPicker() (Tab, tea.Cmd) {
+	entry := t.currentEntry()
+	if entry == nil {
+		return t, warnToast("no skill selected")
+	}
+	var options []string
+	for _, g := range t.groups {
+		if g.isAll {
+			continue
+		}
+		options = append(options, g.name)
+	}
+	if len(options) == 0 {
+		return t, warnToast("no skill groups found")
+	}
+	locked := map[string]bool{entry.NormalizedGroup(): true}
+	selected := map[string]bool{}
+	for _, g := range t.extraGroups[entry.ID] {
+		selected[g] = true
+	}
+	t.pickerTitle = "groups · " + entry.ID
+	t.pickerTarget = entry.ID
+	t.pickerOptions = options
+	t.pickerLocked = locked
+	t.pickerSelected = selected
+	t.pickerCursor = 0
+	t.mode = skillModeSkillGroups
+	return t, nil
+}
+
+func (t *skillTab) handlePickerKey(key string) (Tab, tea.Cmd) {
+	switch key {
+	case "esc", "q":
+		t.cancelMode()
+		return t, nil
+	case "up", "k":
+		if len(t.pickerOptions) > 0 {
+			t.pickerCursor = clamp(t.pickerCursor-1, 0, len(t.pickerOptions)-1)
+		}
+		return t, nil
+	case "down", "j":
+		if len(t.pickerOptions) > 0 {
+			t.pickerCursor = clamp(t.pickerCursor+1, 0, len(t.pickerOptions)-1)
+		}
+		return t, nil
+	case " ":
+		if t.pickerCursor < 0 || t.pickerCursor >= len(t.pickerOptions) {
+			return t, nil
+		}
+		opt := t.pickerOptions[t.pickerCursor]
+		if t.pickerLocked[opt] {
+			if t.mode == skillModeGroupMembers {
+				return t, warnToast(opt + " is primary in this group (use skill edit to move primary group)")
+			}
+			return t, warnToast(opt + " is primary group for this skill")
+		}
+		t.pickerSelected[opt] = !t.pickerSelected[opt]
+		return t, nil
+	case "a":
+		allChecked := true
+		hasToggleable := false
+		for _, opt := range t.pickerOptions {
+			if t.pickerLocked[opt] {
+				continue
+			}
+			hasToggleable = true
+			if !t.pickerSelected[opt] {
+				allChecked = false
+				break
+			}
+		}
+		if !hasToggleable {
+			return t, nil
+		}
+		next := !allChecked
+		for _, opt := range t.pickerOptions {
+			if !t.pickerLocked[opt] {
+				t.pickerSelected[opt] = next
+			}
+		}
+		return t, nil
+	case "enter":
+		var chosen []string
+		for _, opt := range t.pickerOptions {
+			if !t.pickerLocked[opt] && t.pickerSelected[opt] {
+				chosen = append(chosen, opt)
+			}
+		}
+		mode := t.mode
+		target := t.pickerTarget
+		mgrs := t.mgr
+		t.cancelMode()
+		if mode == skillModeGroupMembers {
+			return t, func() tea.Msg {
+				grp, err := mgrs.Skill.SetGroupMembers(target, chosen)
+				if err != nil {
+					recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+target, false, "group members failed")
+					return skillReloadMsg{toast: err.Error(), warn: true, group: target}
+				}
+				recordAudit(mgrs, session.AuditOpSkill, "skill-group:"+grp.Name, true, fmt.Sprintf("group members %d", len(grp.Skills)))
+				return skillReloadMsg{toast: fmt.Sprintf("updated %s extra members (%d)", grp.Name, len(grp.Skills)), group: grp.Name}
+			}
+		}
+		return t, func() tea.Msg {
+			extra, err := mgrs.Skill.SetSkillExtraGroups(target, chosen)
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+target, false, "set extra groups failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, id: target}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill:"+target, true, fmt.Sprintf("extra groups %d", len(extra)))
+			return skillReloadMsg{toast: fmt.Sprintf("updated %s custom groups (%d)", target, len(extra)), id: target}
+		}
+	}
+	return t, nil
+}
+
 func (t *skillTab) enterPlan(kind string, all bool) (Tab, tea.Cmd) {
 	return t.enterPlanForVersion(kind, all, "")
 }
@@ -1506,16 +2090,22 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 	if err != nil {
 		return t, warnToast(err.Error())
 	}
-	var items []skill.PlanItem
+	var (
+		items     []skill.PlanItem
+		extraInfo string
+		resolved  = version
+	)
 	switch kind {
 	case "apply":
 		entry, archive, resolvedVer, err := t.mgr.Skill.ArchiveVersion(id, version)
 		if err != nil {
 			return t, warnToast(err.Error())
 		}
+		extraInfo = entry.ExtraInfo
+		resolved = resolvedVer
 		items, err = applier.PlanWithOptions(id, archive, skill.ApplyOptions{
-			ExtraInfo: entry.ExtraInfo,
-			Version:   resolvedVer,
+			ExtraInfo: extraInfo,
+			Version:   resolved,
 		})
 		if err != nil {
 			return t, warnToast(err.Error())
@@ -1527,9 +2117,74 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 	}
 	t.planKind = kind
 	t.planAll = all
+	t.planGroup = ""
 	t.planVersion = version
 	t.planItems = items
+	t.planEntries = []skillPlanEntry{{ID: id, Version: resolved, ExtraInfo: extraInfo, Items: items}}
 	t.pendingID = id
+	t.mode = skillModePlan
+	return t, nil
+}
+
+func (t *skillTab) enterGroupPlan(kind string, all bool, groupName string) (Tab, tea.Cmd) {
+	if t.mgr.Skill == nil {
+		return t, warnToast("skill manager unavailable")
+	}
+	detail, err := t.mgr.Skill.GetGroup(groupName)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	if len(detail.Members) == 0 {
+		return t, warnToast("group " + groupName + " has no skills")
+	}
+	roots := t.selectedRoots(all)
+	applier, err := t.applier(roots)
+	if err != nil {
+		return t, warnToast(err.Error())
+	}
+	planEntries := make([]skillPlanEntry, 0, len(detail.Members))
+	var flatItems []skill.PlanItem
+	for _, m := range detail.Members {
+		var (
+			items     []skill.PlanItem
+			extraInfo string
+			resolved  string
+		)
+		switch kind {
+		case "apply":
+			entry, archive, resolvedVer, err := t.mgr.Skill.ArchiveVersion(m.Entry.ID, "")
+			if err != nil {
+				return t, warnToast(err.Error())
+			}
+			extraInfo = entry.ExtraInfo
+			resolved = resolvedVer
+			items, err = applier.PlanWithOptions(m.Entry.ID, archive, skill.ApplyOptions{
+				ExtraInfo: extraInfo,
+				Version:   resolved,
+			})
+			if err != nil {
+				return t, warnToast(err.Error())
+			}
+		case "unapply":
+			items = applier.UnapplyPlan(m.Entry.ID)
+		default:
+			return t, warnToast("unknown plan kind")
+		}
+		planEntries = append(planEntries, skillPlanEntry{
+			ID:        m.Entry.ID,
+			Version:   resolved,
+			ExtraInfo: extraInfo,
+			Items:     items,
+		})
+		flatItems = append(flatItems, items...)
+	}
+	t.planKind = kind
+	t.planAll = all
+	t.planGroup = groupName
+	t.planVersion = ""
+	t.planItems = flatItems
+	t.planEntries = planEntries
+	t.pendingID = ""
 	t.mode = skillModePlan
 	return t, nil
 }
@@ -1537,9 +2192,7 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 func (t *skillTab) handlePlanKey(key string) (Tab, tea.Cmd) {
 	switch key {
 	case "esc", "n":
-		t.mode = skillModeNormal
-		t.planItems = nil
-		t.pendingID = ""
+		t.cancelMode()
 		return t, nil
 	case "enter", "y":
 		return t, t.executePlan()
@@ -1549,29 +2202,40 @@ func (t *skillTab) handlePlanKey(key string) (Tab, tea.Cmd) {
 
 func (t *skillTab) executePlan() tea.Cmd {
 	id := t.pendingID
+	group := t.planGroup
 	kind := t.planKind
 	all := t.planAll
 	planVer := t.planVersion
+	entries := append([]skillPlanEntry(nil), t.planEntries...)
+	if len(entries) == 0 && id != "" {
+		entries = []skillPlanEntry{{ID: id, Version: planVer}}
+	}
 	roots := t.selectedRoots(all)
 	mgrs := t.mgr
 	scope := t.scopeOrDefault()
 	home := t.mgr.SkillHome
 	project := t.mgr.SkillProject
 	return func() tea.Msg {
+		reloadTarget := func(toast string, warn bool) skillReloadMsg {
+			if group != "" {
+				return skillReloadMsg{toast: toast, warn: warn, group: group}
+			}
+			return skillReloadMsg{toast: toast, warn: warn, id: id}
+		}
 		base := home
 		if scope == "project" {
 			base = project
 			if base == "" {
 				cwd, err := os.Getwd()
 				if err != nil {
-					return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+					return reloadTarget(err.Error(), true)
 				}
 				base = cwd
 			}
 		} else if base == "" {
 			h, err := os.UserHomeDir()
 			if err != nil {
-				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+				return reloadTarget(err.Error(), true)
 			}
 			base = h
 		}
@@ -1579,7 +2243,7 @@ func (t *skillTab) executePlan() tea.Cmd {
 		if stateHome == "" {
 			h, err := os.UserHomeDir()
 			if err != nil {
-				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+				return reloadTarget(err.Error(), true)
 			}
 			stateHome = h
 		}
@@ -1588,58 +2252,89 @@ func (t *skillTab) executePlan() tea.Cmd {
 		if scope == "project" {
 			applier.StateDir = filepath.Join(stateHome, ".local", "state", "senv", "skill-apply")
 		}
-		changes := 0
+		totalChanges := 0
 		failed := false
-		switch kind {
-		case "apply":
-			entry, archive, targetVer, err := mgrs.Skill.ArchiveVersion(id, planVer)
-			if err != nil {
-				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "apply failed")
-				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
-			}
-			results, err := applier.ApplyWithOptions(id, archive, skill.ApplyOptions{
-				ExtraInfo: entry.ExtraInfo,
-				Version:   targetVer,
-			})
-			if err != nil {
-				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "apply failed")
-				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
-			}
-			for _, r := range results {
-				if r.Err != nil {
-					failed = true
-				} else if r.Action.Changes() {
-					changes++
+		for _, pe := range entries {
+			itemChanges := 0
+			itemFailed := false
+			switch kind {
+			case "apply":
+				verArg := pe.Version
+				if group == "" {
+					verArg = planVer
 				}
-			}
-			recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, !failed, fmt.Sprintf("apply %d changes", changes))
-			if failed {
-				return skillReloadMsg{toast: "apply completed with errors", warn: true, id: id}
-			}
-			if changes == 0 {
-				return skillReloadMsg{toast: "nothing to apply", id: id}
-			}
-			return skillReloadMsg{toast: fmt.Sprintf("applied %s (%d)", id, changes), id: id}
-		case "unapply":
-			results := applier.Unapply(id)
-			for _, r := range results {
-				if r.Err != nil {
+				entry, archive, targetVer, err := mgrs.Skill.ArchiveVersion(pe.ID, verArg)
+				if err != nil {
+					recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, false, "apply failed")
+					if group == "" {
+						return reloadTarget(err.Error(), true)
+					}
 					failed = true
-				} else if r.Action.Changes() {
-					changes++
+					continue
 				}
+				results, err := applier.ApplyWithOptions(pe.ID, archive, skill.ApplyOptions{
+					ExtraInfo: entry.ExtraInfo,
+					Version:   targetVer,
+				})
+				if err != nil {
+					recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, false, "apply failed")
+					if group == "" {
+						return reloadTarget(err.Error(), true)
+					}
+					failed = true
+					continue
+				}
+				for _, r := range results {
+					if r.Err != nil {
+						itemFailed = true
+					} else if r.Action.Changes() {
+						itemChanges++
+					}
+				}
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, !itemFailed, fmt.Sprintf("apply %d changes", itemChanges))
+			case "unapply":
+				results := applier.Unapply(pe.ID)
+				for _, r := range results {
+					if r.Err != nil {
+						itemFailed = true
+					} else if r.Action.Changes() {
+						itemChanges++
+					}
+				}
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, !itemFailed, fmt.Sprintf("unapply %d changes", itemChanges))
+			default:
+				return reloadTarget("unknown plan kind", true)
 			}
-			recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, !failed, fmt.Sprintf("unapply %d changes", changes))
-			if failed {
-				return skillReloadMsg{toast: "unapply completed with errors", warn: true, id: id}
+			if itemFailed {
+				failed = true
 			}
-			if changes == 0 {
-				return skillReloadMsg{toast: "nothing to unapply", id: id}
-			}
-			return skillReloadMsg{toast: fmt.Sprintf("unapplied %s (%d)", id, changes), id: id}
-		default:
-			return skillReloadMsg{toast: "unknown plan kind", warn: true, id: id}
+			totalChanges += itemChanges
 		}
+
+		if group != "" {
+			if failed {
+				return reloadTarget(fmt.Sprintf("%s group %s completed with errors", kind, group), true)
+			}
+			if totalChanges == 0 {
+				return reloadTarget("nothing to "+kind, false)
+			}
+			verb := "applied"
+			if kind == "unapply" {
+				verb = "unapplied"
+			}
+			return reloadTarget(fmt.Sprintf("%s group %s (%d changes, %d skills)", verb, group, totalChanges, len(entries)), false)
+		}
+		if failed {
+			return reloadTarget(kind+" completed with errors", true)
+		}
+		if totalChanges == 0 {
+			return reloadTarget("nothing to "+kind, false)
+		}
+		verb := "applied"
+		if kind == "unapply" {
+			verb = "unapplied"
+		}
+		return reloadTarget(fmt.Sprintf("%s %s (%d)", verb, id, totalChanges), false)
 	}
 }
 
@@ -1657,6 +2352,12 @@ func (t *skillTab) View() string {
 		overlay = modalBox(t.width, t.height, "delete "+t.pendingID+" from vault?",
 			"only removes the vault entry; applied skill directories stay on disk.\nuse u/U to unapply managed trees.",
 			"enter/y confirm · esc/n cancel")
+	case t.mode == skillModeGroupDelete:
+		body := fmt.Sprintf("delete custom group %q?", t.pendingGroup)
+		if t.pendingExtraCnt > 0 {
+			body = fmt.Sprintf("delete custom group %q and clear %d extra skill reference(s)?\n(all skill entries stay in their primary groups.)", t.pendingGroup, t.pendingExtraCnt)
+		}
+		overlay = modalBox(t.width, t.height, "delete group · "+t.pendingGroup, body, "enter/y confirm · esc/n cancel")
 	case t.mode == skillModePlan:
 		overlay = t.renderPlan()
 	case t.mode == skillModePullPlan:
@@ -1665,6 +2366,8 @@ func (t *skillTab) View() string {
 		overlay = t.renderVersions()
 	case t.mode == skillModeUpstreams:
 		overlay = t.renderUpstreams()
+	case t.mode == skillModeGroupMembers, t.mode == skillModeSkillGroups:
+		overlay = t.renderPicker()
 	}
 	body := t.renderPanes()
 	if overlay != "" {
@@ -1694,20 +2397,68 @@ func (t *skillTab) renderVersions() string {
 
 func (t *skillTab) renderPlan() string {
 	var b strings.Builder
-	skillLabel := t.pendingID
-	if t.planVersion != "" {
-		skillLabel += "@" + t.planVersion
+	if t.planGroup != "" {
+		fmt.Fprintf(&b, "group: %s (%d skills)\nscope: %s\n", t.planGroup, len(t.planEntries), t.scopeOrDefault())
+	} else {
+		skillLabel := t.pendingID
+		if t.planVersion != "" {
+			skillLabel += "@" + t.planVersion
+		}
+		fmt.Fprintf(&b, "skill: %s\nscope: %s\n", skillLabel, t.scopeOrDefault())
 	}
-	fmt.Fprintf(&b, "skill: %s\nscope: %s\n", skillLabel, t.scopeOrDefault())
+	maxItems := maxInt(t.height-8, 6)
+	shown := 0
 	for _, it := range t.planItems {
-		fmt.Fprintf(&b, "  [%s] %s\n    %s\n", it.Action, it.Target, it.Reason)
+		if shown >= maxItems {
+			fmt.Fprintf(&b, "  ... (%d more item(s))\n", len(t.planItems)-shown)
+			break
+		}
+		if t.planGroup != "" {
+			fmt.Fprintf(&b, "  [%s] %s -> %s\n", it.Action, it.ID, it.Target)
+		} else {
+			fmt.Fprintf(&b, "  [%s] %s\n    %s\n", it.Action, it.Target, it.Reason)
+		}
+		shown++
 	}
 	title := t.planKind + " plan"
+	if t.planGroup != "" {
+		title = t.planKind + " group · " + t.planGroup
+	}
 	if t.planAll {
 		title += " (all targets)"
 	}
 	return modalBox(t.width, t.height, title, strings.TrimRight(b.String(), "\n"),
 		"enter/y confirm · esc/n cancel")
+}
+
+func (t *skillTab) renderPicker() string {
+	var b strings.Builder
+	if len(t.pickerOptions) == 0 {
+		b.WriteString("(nothing to select)")
+	} else {
+		maxRows := maxInt(t.height-8, 6)
+		start := 0
+		if t.pickerCursor >= maxRows {
+			start = t.pickerCursor - maxRows + 1
+		}
+		end := minInt(len(t.pickerOptions), start+maxRows)
+		for i := start; i < end; i++ {
+			opt := t.pickerOptions[i]
+			mark := "[ ]"
+			suffix := ""
+			if t.pickerLocked[opt] {
+				mark = "[*]"
+				suffix = " [primary]"
+			} else if t.pickerSelected[opt] {
+				mark = "[x]"
+			}
+			line := fmt.Sprintf("%s %s%s", mark, opt, suffix)
+			b.WriteString(cursorLine(truncateWidth(line, maxInt(t.width-12, 24)), i == t.pickerCursor))
+			b.WriteByte('\n')
+		}
+	}
+	return modalBox(t.width, t.height, t.pickerTitle, strings.TrimRight(b.String(), "\n"),
+		"space toggle · a toggle all · enter save · esc cancel")
 }
 
 func (t *skillTab) renderUpstreams() string {
@@ -1852,6 +2603,17 @@ func (t *skillTab) skillLines(width int) []string {
 		}
 		if e.CurrentVersion != "" {
 			name += "@" + e.CurrentVersion
+		}
+		if all {
+			if extras := t.extraGroups[e.ID]; len(extras) > 0 {
+				if len(extras) <= 2 {
+					name += " [+" + strings.Join(extras, ",") + "]"
+				} else {
+					name += fmt.Sprintf(" [+%s,%s,+%d]", extras[0], extras[1], len(extras)-2)
+				}
+			}
+		} else if row, ok := t.currentGroupRow(); ok && !row.isAll && e.NormalizedGroup() != row.name {
+			name += " (from " + e.NormalizedGroup() + ")"
 		}
 		if ups := e.EffectiveUpstreams(); len(ups) > 0 {
 			badge := " [up]"

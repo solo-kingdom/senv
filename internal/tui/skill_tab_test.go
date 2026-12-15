@@ -548,3 +548,201 @@ func TestSkillTabMultiUpstreamsModalAndForceConflict(t *testing.T) {
 		t.Fatalf("expected 1 upstream left after unbind, got %+v err=%v", entry, err)
 	}
 }
+
+func TestSkillTabCustomGroupsMembersAndBatchApply(t *testing.T) {
+	tab, home := newSkillTestTab(t)
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "alpha", SourceDir: writeSkillDir(t, "alpha"), Group: "core", Description: "alpha skill"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "beta", SourceDir: writeSkillDir(t, "beta"), Group: "core", Description: "beta skill"}); err != nil {
+		t.Fatal(err)
+	}
+	tab = loadSkillTab(t, tab)
+
+	// 1. 按 + 新建自定义场景组 work
+	tab = skillKey(t, tab, "+")
+	if tab.form == nil {
+		t.Fatal("expected new group form on '+'")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"name":            "work",
+			"description":     "work scene",
+			"default_install": "inherit",
+			"scope":           "global",
+			"install_path":    "",
+			"targets":         "agents",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	if tab.selectedGroupName() != "work" {
+		t.Fatalf("expected cursor on new group work, got %q", tab.selectedGroupName())
+	}
+
+	// 2. 侧栏选中 work 按 e 编辑描述
+	tab = skillKey(t, tab, "e")
+	if tab.form == nil {
+		t.Fatal("expected edit group form on 'e'")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"description":     "work scene updated",
+			"default_install": "inherit",
+			"scope":           "global",
+			"install_path":    "",
+			"targets":         "all",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	// 3. 侧栏选中 work 按 m 打开组成员多选，勾选 alpha（游标 0）并保存
+	tab = skillKey(t, tab, "m")
+	if tab.mode != skillModeGroupMembers || len(tab.pickerOptions) != 2 {
+		t.Fatalf("expected skillModeGroupMembers with 2 options, got mode=%v opts=%v", tab.mode, tab.pickerOptions)
+	}
+	tab = skillKey(t, tab, " ")
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	// All 计唯一数 (2)，work 计 1，core 计 2
+	if got := groupCount(tab, "All"); got != 2 {
+		t.Fatalf("All count = %d, want 2 (must not double count)", got)
+	}
+	if got := groupCount(tab, "work"); got != 1 {
+		t.Fatalf("work count = %d, want 1", got)
+	}
+	// work 分组视图下 alpha 标注 (from core)
+	if view := tab.View(); !strings.Contains(view, "alpha@v1 (from core)") {
+		t.Fatalf("work group view missing (from core):\n%s", view)
+	}
+
+	// 4. 切到 core 组 -> 列表栏选 beta 按 t 打开所属组多选并勾选 work（选项: core[primary], default, work）
+	for i, g := range tab.groups {
+		if g.name == "core" {
+			tab.groupIndex = i
+			break
+		}
+	}
+	tab.skillIndex = 1 // beta
+	tab.focus = skillPaneList
+	tab = skillKey(t, tab, "t")
+	if tab.mode != skillModeSkillGroups {
+		t.Fatalf("expected skillModeSkillGroups on 't', got %v", tab.mode)
+	}
+	// 游标在 core (primary)，按 space 不应取消；移动到 work 并勾选
+	tab = skillKey(t, tab, " ")
+	for i, opt := range tab.pickerOptions {
+		if opt == "work" {
+			tab.pickerCursor = i
+			break
+		}
+	}
+	tab = skillKey(t, tab, " ")
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	if got := groupCount(tab, "work"); got != 2 || groupCount(tab, "All") != 2 {
+		t.Fatalf("after t toggle: All=%d work=%d", groupCount(tab, "All"), groupCount(tab, "work"))
+	}
+
+	// 5. `/` 过滤按额外组名 "work" 命中 core 下的 alpha/beta
+	tab = skillKey(t, tab, "/")
+	for _, ch := range []string{"w", "o", "r", "k"} {
+		tab = skillKey(t, tab, ch)
+	}
+	if len(tab.visibleEntries()) != 2 {
+		t.Fatalf("filter by extra group work should show 2 entries, got %d", len(tab.visibleEntries()))
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		return c
+	}()).(*skillTab)
+
+	// 6. 侧栏选中 work 按 X 整组 apply（alpha + beta 均写入双根），再按 U 整组 unapply
+	tab.focus = skillPaneGroup
+	for i, g := range tab.groups {
+		if g.name == "work" {
+			tab.groupIndex = i
+			break
+		}
+	}
+	tab = skillKey(t, tab, "enter")
+	if tab.detail == nil || !strings.Contains(tab.detail.View(), "extra; primary: core") {
+		t.Fatalf("group detail missing extra member")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		return c
+	}()).(*skillTab)
+
+	tab = skillKey(t, tab, "X")
+	if tab.mode != skillModePlan || tab.planGroup != "work" || len(tab.planItems) != 4 {
+		t.Fatalf("expected group apply plan for work (4 items), got mode=%v group=%q items=%d", tab.mode, tab.planGroup, len(tab.planItems))
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	for _, id := range []string{"alpha", "beta"} {
+		for _, root := range skill.DefaultRoots {
+			if _, err := os.Stat(filepath.Join(home, root, id, skill.OwnedMarker)); err != nil {
+				t.Fatalf("missing applied %s in %s: %v", id, root, err)
+			}
+		}
+	}
+
+	tab = skillKey(t, tab, "U")
+	if tab.mode != skillModePlan || tab.planKind != "unapply" || tab.planGroup != "work" {
+		t.Fatalf("expected group unapply plan, got mode=%v kind=%s group=%q", tab.mode, tab.planKind, tab.planGroup)
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	for _, id := range []string{"alpha", "beta"} {
+		for _, root := range skill.DefaultRoots {
+			if _, err := os.Lstat(filepath.Join(home, root, id)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed from %s", id, root)
+			}
+		}
+	}
+
+	// 7. 侧栏删除分组：core 含主归属不可删；work 仅含额外成员可确认删除且保留 skill 本体
+	for i, g := range tab.groups {
+		if g.name == "core" {
+			tab.groupIndex = i
+			break
+		}
+	}
+	tab = skillKey(t, tab, "d")
+	if tab.mode == skillModeGroupDelete {
+		t.Fatal("deleting group with primary skills must be blocked")
+	}
+	for i, g := range tab.groups {
+		if g.name == "work" {
+			tab.groupIndex = i
+			break
+		}
+	}
+	tab = skillKey(t, tab, "d")
+	if tab.mode != skillModeGroupDelete || tab.pendingExtraCnt != 2 {
+		t.Fatalf("expected group delete confirm with 2 extra refs, got mode=%v cnt=%d", tab.mode, tab.pendingExtraCnt)
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+	if groupCount(tab, "work") != -1 || len(tab.entries) != 2 {
+		t.Fatalf("work should be deleted while skills kept: groups=%+v entries=%d", tab.groups, len(tab.entries))
+	}
+}

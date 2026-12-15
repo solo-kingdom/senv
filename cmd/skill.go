@@ -32,6 +32,7 @@ for routine machine setup.`,
 var (
 	skillSource           string
 	skillGroup            string
+	skillAddExtraGroups   []string
 	skillDescription      string
 	skillForce            bool
 	skillAddDefault       bool
@@ -48,6 +49,8 @@ var (
 	skillAddNote          string
 
 	skillEditGroup         string
+	skillEditAddGroups     []string
+	skillEditRemoveGroups  []string
 	skillEditDescription   string
 	skillEditDefault       string
 	skillEditScope         string
@@ -58,20 +61,25 @@ var (
 	skillEditUpstream      string
 	skillEditUpstreamMount string
 
-	skillListGroup       string
+	skillListGroups      []string
 	skillListDefaultOnly bool
 	skillListScope       string
 	skillListJSON        bool
 	skillVersionListJSON bool
 
+	skillGrpListJSON    bool
+	skillGrpShowJSON    bool
 	skillGrpDescription string
 	skillGrpDefault     bool
 	skillGrpEditDefault string
 	skillGrpScope       string
 	skillGrpInstallPath string
 	skillGrpTargets     []string
+	skillGrpSkills      []string
+	skillGrpDeleteForce bool
+	skillGrpMemberClear bool
 
-	skillApplyGroup      string
+	skillApplyGroups     []string
 	skillApplyDefault    bool
 	skillApplyAll        bool
 	skillApplyDryRun     bool
@@ -81,6 +89,18 @@ var (
 	skillApplyForceScope bool
 	skillApplyTargets    []string
 )
+
+func splitCommaFlags(vals []string) []string {
+	var out []string
+	for _, raw := range vals {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
 
 func getSkillManager() (*skill.Manager, error) {
 	auth, err := resolveAuth(getConfigPath(), getDataPath(), authPrompt)
@@ -203,6 +223,7 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			ID:             id,
 			SourceDir:      src,
 			Group:          skillGroup,
+			ExtraGroups:    splitCommaFlags(skillAddExtraGroups),
 			Description:    skillDescription,
 			DescriptionSet: descSet,
 			DefaultInstall: defaultPtr,
@@ -251,6 +272,14 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 		if cmd.Flags().Changed("group") {
 			g := skillEditGroup
 			opts.Group = &g
+			changed++
+		}
+		if cmd.Flags().Changed("add-group") || len(skillEditAddGroups) > 0 {
+			opts.AddGroups = splitCommaFlags(skillEditAddGroups)
+			changed++
+		}
+		if cmd.Flags().Changed("remove-group") || len(skillEditRemoveGroups) > 0 {
+			opts.RemoveGroups = splitCommaFlags(skillEditRemoveGroups)
 			changed++
 		}
 		if cmd.Flags().Changed("description") {
@@ -314,7 +343,7 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 			return fmt.Errorf("--mount on 'skill edit' requires --upstream (or use 'senv skill upstream edit <id> <name> --mount <path>')")
 		}
 		if changed == 0 {
-			return fmt.Errorf("specify at least one field to edit (--group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream)")
+			return fmt.Errorf("specify at least one field to edit (--group, --add-group, --remove-group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream)")
 		}
 		mgr, err := getSkillManager()
 		if err != nil {
@@ -378,8 +407,9 @@ var skillListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		filterGroups := splitCommaFlags(skillListGroups)
 		items, groups, err := mgr.ListWithPolicy(skill.ListFilter{
-			Group:       skillListGroup,
+			Groups:      filterGroups,
 			DefaultOnly: skillListDefaultOnly,
 			Scope:       skillListScope,
 		})
@@ -393,6 +423,65 @@ var skillListCmd = &cobra.Command{
 		}
 		if len(items) == 0 {
 			fmt.Println("No skills found")
+			return nil
+		}
+
+		printSkillItem := func(it skill.ListedSkill, displayGroup string) {
+			defTag := "manual"
+			if it.Policy.DefaultInstall {
+				defTag = "default"
+			}
+			label := it.Entry.ID
+			if it.Entry.CurrentVersion != "" {
+				label += "@" + it.Entry.CurrentVersion
+			}
+			extraSuffix := ""
+			if displayGroup != "" && it.Entry.NormalizedGroup() != displayGroup {
+				extraSuffix = fmt.Sprintf(" (primary: %s)", it.Entry.NormalizedGroup())
+			}
+			if len(it.ExtraGroups) > 0 {
+				extraSuffix += fmt.Sprintf(" (+%s)", strings.Join(it.ExtraGroups, ","))
+			}
+			fmt.Printf("    %s [%s] (%s, %s)%s\n", label, it.Entry.NormalizedGroup(), defTag, formatInstallLocation(it.Policy), extraSuffix)
+			if it.Entry.Description != "" {
+				fmt.Printf("      Description: %s\n", it.Entry.Description)
+			}
+			if ups := it.Entry.EffectiveUpstreams(); len(ups) == 1 {
+				u := ups[0]
+				fmt.Printf("      Upstream: %s [%s] <- %s\n", u.Name, u.Mount, u.Source)
+			} else if len(ups) > 1 {
+				names := make([]string, 0, len(ups))
+				for _, u := range ups {
+					names = append(names, u.Name)
+				}
+				fmt.Printf("      Upstreams (%d): %s\n", len(ups), strings.Join(names, ", "))
+			}
+			fmt.Printf("      Updated: %s\n", it.Entry.UpdatedAt)
+		}
+
+		if len(filterGroups) == 1 {
+			g, _ := storage.ValidateSkillGroup(filterGroups[0])
+			grpMeta := groups[g]
+			header := fmt.Sprintf("  [%s] (%d)", g, len(items))
+			if summary := formatGroupPolicySummary(grpMeta); summary != "" {
+				header += "  " + summary
+			}
+			if grpMeta.Description != "" {
+				header += "  — " + grpMeta.Description
+			}
+			fmt.Println("Skills:")
+			fmt.Println(header)
+			for _, it := range items {
+				printSkillItem(it, g)
+			}
+			return nil
+		}
+
+		if len(filterGroups) > 1 {
+			fmt.Printf("Skills (groups: %s; %d total):\n", strings.Join(filterGroups, ", "), len(items))
+			for _, it := range items {
+				printSkillItem(it, "")
+			}
 			return nil
 		}
 
@@ -427,29 +516,7 @@ var skillListCmd = &cobra.Command{
 			}
 			fmt.Println(header)
 			for _, it := range byGroup[g] {
-				defTag := "manual"
-				if it.Policy.DefaultInstall {
-					defTag = "default"
-				}
-				label := it.Entry.ID
-				if it.Entry.CurrentVersion != "" {
-					label += "@" + it.Entry.CurrentVersion
-				}
-				fmt.Printf("    %s [%s] (%s, %s)\n", label, g, defTag, formatInstallLocation(it.Policy))
-				if it.Entry.Description != "" {
-					fmt.Printf("      Description: %s\n", it.Entry.Description)
-				}
-				if ups := it.Entry.EffectiveUpstreams(); len(ups) == 1 {
-					u := ups[0]
-					fmt.Printf("      Upstream: %s [%s] <- %s\n", u.Name, u.Mount, u.Source)
-				} else if len(ups) > 1 {
-					names := make([]string, 0, len(ups))
-					for _, u := range ups {
-						names = append(names, u.Name)
-					}
-					fmt.Printf("      Upstreams (%d): %s\n", len(ups), strings.Join(names, ", "))
-				}
-				fmt.Printf("      Updated: %s\n", it.Entry.UpdatedAt)
+				printSkillItem(it, g)
 			}
 		}
 		return nil
@@ -486,6 +553,9 @@ var skillShowCmd = &cobra.Command{
 		p := detail.Policy
 		fmt.Printf("ID: %s\n", e.ID)
 		fmt.Printf("Group: %s\n", e.NormalizedGroup())
+		if len(detail.ExtraGroups) > 0 {
+			fmt.Printf("Extra Groups: %s\n", strings.Join(detail.ExtraGroups, ", "))
+		}
 		if detail.DisplayVersion != "" {
 			if detail.DisplayVersion == e.CurrentVersion {
 				fmt.Printf("Version: %s (active)\n", detail.DisplayVersion)
@@ -727,13 +797,22 @@ var skillGroupListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		if skillGrpListJSON {
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(groups)
+		}
 		if len(groups) == 0 {
 			fmt.Println("No skill groups found")
 			return nil
 		}
 		fmt.Println("Skill Groups:")
 		for _, g := range groups {
-			line := fmt.Sprintf("  %s (%d skill(s))", g.Group.Name, g.Count)
+			countText := fmt.Sprintf("%d skill(s)", g.Count)
+			if g.ExtraCount > 0 {
+				countText = fmt.Sprintf("%d skill(s): %d primary, %d extra", g.Count, g.PrimaryCount, g.ExtraCount)
+			}
+			line := fmt.Sprintf("  %s (%s)", g.Group.Name, countText)
 			if summary := formatGroupPolicySummary(g.Group); summary != "" {
 				line += "  [" + summary + "]"
 			}
@@ -741,6 +820,53 @@ var skillGroupListCmd = &cobra.Command{
 			if g.Group.Description != "" {
 				fmt.Printf("    Description: %s\n", g.Group.Description)
 			}
+		}
+		return nil
+	},
+}
+
+var skillGroupShowCmd = &cobra.Command{
+	Use:   "show <name>",
+	Short: "Show a skill group's policy and members",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		autoPull(cmd, refreshRequested(cmd))
+		mgr, err := getSkillManager()
+		if err != nil {
+			return err
+		}
+		detail, err := mgr.GetGroup(args[0])
+		if err != nil {
+			return err
+		}
+		if skillGrpShowJSON {
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(detail)
+		}
+		out := cmd.OutOrStdout()
+		fmt.Fprintf(out, "Group: %s\n", detail.Group.Name)
+		if detail.Group.Description != "" {
+			fmt.Fprintf(out, "Description: %s\n", detail.Group.Description)
+		}
+		if summary := formatGroupPolicySummary(detail.Group); summary != "" {
+			fmt.Fprintf(out, "Policy: %s\n", summary)
+		}
+		fmt.Fprintf(out, "Members (%d: %d primary, %d extra):\n", len(detail.Members), detail.PrimaryCount, detail.ExtraCount)
+		for _, m := range detail.Members {
+			label := m.Entry.ID
+			if m.Entry.CurrentVersion != "" {
+				label += "@" + m.Entry.CurrentVersion
+			}
+			role := "primary"
+			if !m.Primary {
+				role = "extra; primary: " + m.Entry.NormalizedGroup()
+			}
+			line := fmt.Sprintf("  %s [%s]", label, role)
+			if m.Entry.Description != "" {
+				line += " — " + m.Entry.Description
+			}
+			fmt.Fprintln(out, line)
 		}
 		return nil
 	},
@@ -771,6 +897,7 @@ var skillGroupAddCmd = &cobra.Command{
 			InstallScope:   skillGrpScope,
 			InstallPath:    skillGrpInstallPath,
 			Targets:        skillGrpTargets,
+			Skills:         splitCommaFlags(skillGrpSkills),
 		})
 		if err != nil {
 			auditOp(session.AuditOpSkill, "skill-group:"+name, false, "group add 失败")
@@ -846,7 +973,7 @@ var skillGroupEditCmd = &cobra.Command{
 var skillGroupDeleteCmd = &cobra.Command{
 	Use:     "delete <name>",
 	Aliases: []string{"rm"},
-	Short:   "Delete an empty skill group",
+	Short:   "Delete a skill group (use --force when extra-member references exist)",
 	Args:    cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -854,7 +981,7 @@ var skillGroupDeleteCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		if err := mgr.DeleteGroup(name); err != nil {
+		if err := mgr.DeleteGroupWithOptions(name, skillGrpDeleteForce); err != nil {
 			auditOp(session.AuditOpSkill, "skill-group:"+name, false, "group delete 失败")
 			return err
 		}
@@ -864,16 +991,99 @@ var skillGroupDeleteCmd = &cobra.Command{
 	},
 }
 
+var skillGroupMemberCmd = &cobra.Command{
+	Use:   "member",
+	Short: "Manage extra skill members in a group (add, remove, set)",
+	Long: `Manage many-to-many scene memberships for a skill group.
+Skills keep their primary storage group while appearing as extra members in any
+number of custom scene groups for 'skill apply --group <g1,g2>'.`,
+}
+
+var skillGroupMemberAddCmd = &cobra.Command{
+	Use:     "add <group> <id> [id...]",
+	Aliases: []string{"a"},
+	Short:   "Add skill(s) as extra members of a group",
+	Args:    cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		groupName := args[0]
+		mgr, err := getSkillManager()
+		if err != nil {
+			return err
+		}
+		grp, err := mgr.AddGroupMembers(groupName, args[1:])
+		if err != nil {
+			auditOp(session.AuditOpSkill, "skill-group:"+groupName, false, "group member add 失败")
+			return err
+		}
+		auditOp(session.AuditOpSkill, "skill-group:"+grp.Name, true, "group member add")
+		fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated group %s (%d extra member(s))\n", grp.Name, len(grp.Skills))
+		return nil
+	},
+}
+
+var skillGroupMemberRemoveCmd = &cobra.Command{
+	Use:     "remove <group> <id> [id...]",
+	Aliases: []string{"rm"},
+	Short:   "Remove extra skill member(s) from a group",
+	Args:    cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		groupName := args[0]
+		mgr, err := getSkillManager()
+		if err != nil {
+			return err
+		}
+		grp, err := mgr.RemoveGroupMembers(groupName, args[1:])
+		if err != nil {
+			auditOp(session.AuditOpSkill, "skill-group:"+groupName, false, "group member remove 失败")
+			return err
+		}
+		auditOp(session.AuditOpSkill, "skill-group:"+grp.Name, true, "group member remove")
+		fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated group %s (%d extra member(s))\n", grp.Name, len(grp.Skills))
+		return nil
+	},
+}
+
+var skillGroupMemberSetCmd = &cobra.Command{
+	Use:   "set <group> [<id...> | --clear]",
+	Short: "Replace extra skill members of a group (primary members stay unchanged)",
+	Args:  cobra.MinimumNArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		groupName := args[0]
+		if skillGrpMemberClear && len(args) > 1 {
+			return fmt.Errorf("--clear cannot be combined with skill ids")
+		}
+		if !skillGrpMemberClear && len(args) == 1 {
+			return fmt.Errorf("specify skill id(s) or pass --clear to remove all extra members from group %q", groupName)
+		}
+		var ids []string
+		if !skillGrpMemberClear {
+			ids = args[1:]
+		}
+		mgr, err := getSkillManager()
+		if err != nil {
+			return err
+		}
+		grp, err := mgr.SetGroupMembers(groupName, ids)
+		if err != nil {
+			auditOp(session.AuditOpSkill, "skill-group:"+groupName, false, "group member set 失败")
+			return err
+		}
+		auditOp(session.AuditOpSkill, "skill-group:"+grp.Name, true, "group member set")
+		fmt.Fprintf(cmd.OutOrStdout(), "✓ Set group %s extra members (%d)\n", grp.Name, len(grp.Skills))
+		return nil
+	},
+}
+
 var skillApplyCmd = &cobra.Command{
-	Use:   "apply [id[@version] ...] | --group <group> | --default | --all",
+	Use:   "apply [id[@version] ...] | --group <g1,g2> | --default | --all",
 	Short: "Write skills from the vault into local agent skills directories",
 	Long: `Expand skills from the vault into agent skills directories.
 
 Skill selection (exactly one):
   apply <id>[@<version>] ...   one or more skill ids (optionally pinned to a version snapshot)
-  --group <group>         every skill in that group
-  --default               every skill whose effective default_install is true
-  --all                   every skill in the vault (select-all)
+  --group <group>[,<group>...] every skill in those group(s) (primary + extra members, repeatable)
+  --default                    every skill whose effective default_install is true
+  --all                        every skill in the vault (select-all)
 
 Install location:
   (omitted)                 auto-route each skill by its effective install_scope /
@@ -910,7 +1120,7 @@ dotf is not involved.`,
 }
 
 var skillUnapplyCmd = &cobra.Command{
-	Use:   "unapply [id ...] | --group <group> | --default | --all",
+	Use:   "unapply [id ...] | --group <g1,g2> | --default | --all",
 	Short: "Remove senv-managed skill directories from local agent skills roots",
 	Long: `Remove skill directories that were written by 'skill apply' (directories that
 contain a .senv-owned marker). Selection, --scope, --dir, and --target match 'skill apply'.
@@ -931,11 +1141,12 @@ Vault entries are not deleted. Use --dry-run to print the plan only.`,
 func init() {
 	rootCmd.AddCommand(skillCmd)
 	skillCmd.AddCommand(skillAddCmd, skillEditCmd, skillListCmd, skillShowCmd, skillRemoveCmd, skillGroupCmd, skillVersionCmd, skillApplyCmd, skillUnapplyCmd)
-	skillGroupCmd.AddCommand(skillGroupListCmd, skillGroupAddCmd, skillGroupEditCmd, skillGroupDeleteCmd)
+	skillGroupCmd.AddCommand(skillGroupListCmd, skillGroupShowCmd, skillGroupAddCmd, skillGroupEditCmd, skillGroupDeleteCmd, skillGroupMemberCmd)
+	skillGroupMemberCmd.AddCommand(skillGroupMemberAddCmd, skillGroupMemberRemoveCmd, skillGroupMemberSetCmd)
 	skillVersionCmd.AddCommand(skillVersionListCmd, skillVersionUseCmd, skillVersionRemoveCmd)
 
 	for _, c := range []*cobra.Command{skillApplyCmd, skillUnapplyCmd} {
-		c.Flags().StringVar(&skillApplyGroup, "group", "", "every skill in this group")
+		c.Flags().StringArrayVar(&skillApplyGroups, "group", nil, "every skill in these group(s) (repeatable / comma-separated)")
 		c.Flags().BoolVar(&skillApplyDefault, "default", false, "every skill with effective default_install=true")
 		c.Flags().BoolVar(&skillApplyAll, "all", false, "every skill in the vault")
 		c.Flags().StringVar(&skillApplyScope, "scope", "", "override install scope: global ($HOME) or project (CWD/--dir); omitted = route by skill policy")
@@ -948,7 +1159,8 @@ func init() {
 	}
 
 	skillAddCmd.Flags().StringVar(&skillSource, "source", "", "skill source directory or single SKILL.md file")
-	skillAddCmd.Flags().StringVar(&skillGroup, "group", "", "group name (default: default; with --force keeps the existing group)")
+	skillAddCmd.Flags().StringVar(&skillGroup, "group", "", "primary group name (default: default; with --force keeps the existing group)")
+	skillAddCmd.Flags().StringArrayVar(&skillAddExtraGroups, "extra-group", nil, "also add skill to existing custom scene group(s) (repeatable / comma-separated)")
 	skillAddCmd.Flags().StringVar(&skillDescription, "description", "", "human-readable description")
 	skillAddCmd.Flags().BoolVar(&skillAddDefault, "default-install", false, "mark this skill for 'skill apply --default'")
 	skillAddCmd.Flags().BoolVar(&skillAddNoDefault, "no-default-install", false, "explicitly exclude this skill from 'skill apply --default'")
@@ -965,7 +1177,9 @@ func init() {
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
 	skillAddCmd.MarkFlagsOneRequired("source", "upstream")
 
-	skillEditCmd.Flags().StringVar(&skillEditGroup, "group", "", "move skill to another group")
+	skillEditCmd.Flags().StringVar(&skillEditGroup, "group", "", "move skill to another primary group")
+	skillEditCmd.Flags().StringArrayVar(&skillEditAddGroups, "add-group", nil, "add skill as extra member of existing group(s) (repeatable / comma-separated)")
+	skillEditCmd.Flags().StringArrayVar(&skillEditRemoveGroups, "remove-group", nil, "remove skill from extra group(s) (repeatable / comma-separated)")
 	skillEditCmd.Flags().StringVar(&skillEditDescription, "description", "", "update description")
 	skillEditCmd.Flags().StringVar(&skillEditDefault, "default-install", "", "true, false, or inherit")
 	skillEditCmd.Flags().StringVar(&skillEditScope, "scope", "", "global, project, or inherit")
@@ -976,13 +1190,18 @@ func init() {
 	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, http(s) URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamMount, "mount", "", "mount path when binding a single upstream via --upstream (default: references/<id>; '.' for root)")
 
-	skillListCmd.Flags().StringVar(&skillListGroup, "group", "", "filter by group")
+	skillListCmd.Flags().StringArrayVar(&skillListGroups, "group", nil, "filter by group(s) (primary + extra members; repeatable / comma-separated)")
 	skillListCmd.Flags().BoolVar(&skillListDefaultOnly, "default", false, "only list skills with effective default_install=true")
 	skillListCmd.Flags().StringVar(&skillListScope, "scope", "", "filter by effective install scope (global or project)")
 	skillListCmd.Flags().BoolVar(&skillListJSON, "json", false, "output as JSON")
 	addRefreshFlag(skillListCmd)
 	addRefreshFlag(skillShowCmd)
+
+	skillGroupListCmd.Flags().BoolVar(&skillGrpListJSON, "json", false, "output as JSON")
 	addRefreshFlag(skillGroupListCmd)
+
+	skillGroupShowCmd.Flags().BoolVar(&skillGrpShowJSON, "json", false, "output as JSON")
+	addRefreshFlag(skillGroupShowCmd)
 
 	skillVersionListCmd.Flags().BoolVar(&skillVersionListJSON, "json", false, "output as JSON")
 	addRefreshFlag(skillVersionListCmd)
@@ -992,12 +1211,16 @@ func init() {
 	skillGroupAddCmd.Flags().StringVar(&skillGrpScope, "scope", "", "group default install scope: global or project")
 	skillGroupAddCmd.Flags().StringVar(&skillGrpInstallPath, "install-path", "", "group default project directory (requires --scope project)")
 	skillGroupAddCmd.Flags().StringArrayVar(&skillGrpTargets, "target", nil, "group default target roots: agents, claude, or all")
+	skillGroupAddCmd.Flags().StringArrayVar(&skillGrpSkills, "skill", nil, "initial extra skill member(s) (repeatable / comma-separated)")
 
 	skillGroupEditCmd.Flags().StringVar(&skillGrpDescription, "description", "", "update group description")
 	skillGroupEditCmd.Flags().StringVar(&skillGrpEditDefault, "default-install", "", "true, false, or inherit")
 	skillGroupEditCmd.Flags().StringVar(&skillGrpScope, "scope", "", "global, project, or inherit")
 	skillGroupEditCmd.Flags().StringVar(&skillGrpInstallPath, "install-path", "", "project directory or empty/inherit to clear")
 	skillGroupEditCmd.Flags().StringArrayVar(&skillGrpTargets, "target", nil, "agents, claude, all, or inherit")
+
+	skillGroupDeleteCmd.Flags().BoolVar(&skillGrpDeleteForce, "force", false, "delete custom group even if extra skill references exist (skills are kept)")
+	skillGroupMemberSetCmd.Flags().BoolVar(&skillGrpMemberClear, "clear", false, "remove all extra skill members from the group")
 }
 
 type resolvedSkillTarget struct {
@@ -1014,11 +1237,12 @@ type skillApplyContext struct {
 }
 
 func resolveSkillApplyContext(cmd *cobra.Command, args []string) (*skillApplyContext, error) {
+	applyGroups := splitCommaFlags(skillApplyGroups)
 	selectors := 0
 	if len(args) > 0 {
 		selectors++
 	}
-	if skillApplyGroup != "" {
+	if len(applyGroups) > 0 {
 		selectors++
 	}
 	if skillApplyDefault {
@@ -1136,8 +1360,19 @@ func resolveSkillApplyContext(cmd *cobra.Command, args []string) (*skillApplyCon
 		for _, it := range listed {
 			selected = append(selected, selectedSkill{item: it})
 		}
+	case len(applyGroups) > 0:
+		if err := mgr.RequireGroupsExist(applyGroups); err != nil {
+			return nil, err
+		}
+		listed, _, err := mgr.ListWithPolicy(skill.ListFilter{Groups: applyGroups})
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range listed {
+			selected = append(selected, selectedSkill{item: it})
+		}
 	default:
-		listed, _, err := mgr.ListWithPolicy(skill.ListFilter{Group: skillApplyGroup})
+		listed, _, err := mgr.ListWithPolicy(skill.ListFilter{})
 		if err != nil {
 			return nil, err
 		}

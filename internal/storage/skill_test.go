@@ -812,3 +812,81 @@ func TestSkillMultiUpstreamsValidationAndNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillGroupMembersNormalizationAndQueries(t *testing.T) {
+	mgr, _ := setupTestManager(t)
+	now := time.Now()
+	globalTrue := true
+	projectScope := SkillScopeProject
+
+	idx := NewSkillIndex()
+	idx.Groups["default"] = SkillGroup{
+		Name:   "default",
+		Skills: []string{"b", "a"}, // extra members in default
+	}
+	idx.Groups["work"] = SkillGroup{
+		Name:           "work",
+		Description:    "work scene",
+		DefaultInstall: &globalTrue,
+		InstallScope:   projectScope,
+		InstallPath:    "~/work",
+		// 包含重复、乱序与主组已是 work 的冗余自引用 ("w1")
+		Skills: []string{"w1", "a", "b", "a"},
+	}
+	idx.Groups["ops"] = SkillGroup{
+		Name:   "ops",
+		Skills: []string{"a"},
+	}
+	idx.Skills["a"] = SkillEntry{ID: "a", Group: "core", CreatedAt: now, UpdatedAt: now}
+	idx.Skills["b"] = SkillEntry{ID: "b", Group: "core", CreatedAt: now, UpdatedAt: now}
+	idx.Skills["w1"] = SkillEntry{ID: "w1", Group: "work", CreatedAt: now, UpdatedAt: now}
+
+	if err := mgr.SaveSkillIndex(idx); err != nil {
+		t.Fatalf("SaveSkillIndex: %v", err)
+	}
+	loaded, err := mgr.LoadSkillIndex()
+	if err != nil {
+		t.Fatalf("LoadSkillIndex: %v", err)
+	}
+
+	// work.Skills 应去重排序并剔除主组已为 work 的 w1
+	if got := strings.Join(loaded.Groups["work"].Skills, ","); got != "a,b" {
+		t.Fatalf("work.Skills = %q, want a,b", got)
+	}
+	if got := strings.Join(loaded.GroupExtraMemberIDs("work"), ","); got != "a,b" {
+		t.Fatalf("GroupExtraMemberIDs(work) = %q, want a,b", got)
+	}
+	if got := strings.Join(loaded.GroupMemberIDs("work"), ","); got != "a,b,w1" {
+		t.Fatalf("GroupMemberIDs(work) = %q, want a,b,w1", got)
+	}
+	if got := strings.Join(loaded.SkillExtraGroups("a"), ","); got != "default,ops,work" {
+		t.Fatalf("SkillExtraGroups(a) = %q, want default,ops,work", got)
+	}
+	if got := strings.Join(loaded.SkillAllGroups("a"), ","); got != "core,default,ops,work" {
+		t.Fatalf("SkillAllGroups(a) = %q, want core,default,ops,work", got)
+	}
+	if !loaded.SkillInGroup("a", "work") || !loaded.SkillInGroup("w1", "work") || loaded.SkillInGroup("w1", "ops") {
+		t.Fatalf("unexpected SkillInGroup results")
+	}
+	// EffectivePolicy 仍严格继承主组 (core -> global/false)，不受 work 额外组影响
+	pol := loaded.EffectivePolicy(loaded.Skills["a"])
+	if pol.DefaultInstall || pol.InstallScope != SkillScopeGlobal || pol.InstallPath != "" {
+		t.Fatalf("EffectivePolicy(a) leaked extra group policy: %+v", pol)
+	}
+
+	// 引用不存在的 skill ID 必须 fail-closed
+	badUnknown := NewSkillIndex()
+	badUnknown.Skills["a"] = SkillEntry{ID: "a", Group: "core", CreatedAt: now, UpdatedAt: now}
+	badUnknown.Groups["work"] = SkillGroup{Name: "work", Skills: []string{"missing"}}
+	if err := mgr.SaveSkillIndex(badUnknown); err == nil || !strings.Contains(err.Error(), "unknown skill") {
+		t.Fatalf("expected unknown skill error, got %v", err)
+	}
+
+	// 非法 skill ID 必须 fail-closed
+	badID := NewSkillIndex()
+	badID.Skills["a"] = SkillEntry{ID: "a", Group: "core", CreatedAt: now, UpdatedAt: now}
+	badID.Groups["work"] = SkillGroup{Name: "work", Skills: []string{"bad@id"}}
+	if err := mgr.SaveSkillIndex(badID); err == nil {
+		t.Fatal("expected invalid skill id error, got nil")
+	}
+}

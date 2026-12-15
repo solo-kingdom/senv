@@ -118,6 +118,47 @@ func MergeSkillIndex3Way(base, local, remote *storage.SkillIndex) (*storage.Skil
 		}
 	}
 
+	if len(conflicts) == 0 {
+		mergedGroupNames := make([]string, 0, len(merged.Groups))
+		for g := range merged.Groups {
+			mergedGroupNames = append(mergedGroupNames, g)
+		}
+		sort.Strings(mergedGroupNames)
+		for _, g := range mergedGroupNames {
+			grp := merged.Groups[g]
+			if len(grp.Skills) == 0 {
+				grp.Skills = nil
+				merged.Groups[g] = grp
+				continue
+			}
+			seen := make(map[string]bool, len(grp.Skills))
+			var clean []string
+			dangling := false
+			for _, id := range grp.Skills {
+				entry, ok := merged.Skills[id]
+				if !ok {
+					conflicts = append(conflicts, "group:"+g)
+					dangling = true
+					break
+				}
+				if entry.NormalizedGroup() == g || seen[id] {
+					continue
+				}
+				seen[id] = true
+				clean = append(clean, id)
+			}
+			if dangling {
+				continue
+			}
+			sort.Strings(clean)
+			if len(clean) == 0 {
+				clean = nil
+			}
+			grp.Skills = clean
+			merged.Groups[g] = grp
+		}
+	}
+
 	if len(conflicts) > 0 {
 		return nil, conflicts, nil
 	}

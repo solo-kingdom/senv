@@ -143,3 +143,86 @@ func TestMergeSkillIndex3WayMultiUpstreams(t *testing.T) {
 		t.Fatalf("lwiki upstreams = %+v, want [llmwiki]", merged.Skills["lwiki"].Upstreams)
 	}
 }
+
+func TestMergeSkillIndex3WayCustomGroupMembersAndIntegrity(t *testing.T) {
+	base := &storage.SkillIndex{
+		Groups: map[string]storage.SkillGroup{
+			"work": {Name: "work", Description: "work", Skills: []string{"butler"}},
+			"core": {Name: "core", Description: "core"},
+		},
+		Skills: map[string]storage.SkillEntry{
+			"butler": {ID: "butler", Group: "core", CurrentVersion: "v1"},
+			"hela":   {ID: "hela", Group: "core", CurrentVersion: "v1"},
+		},
+	}
+
+	// 1. local 改 work 成员增加 hela；remote 升 butler 版本到 v2 → 无冲突合并
+	local := &storage.SkillIndex{
+		Groups: map[string]storage.SkillGroup{
+			"work": {Name: "work", Description: "work", Skills: []string{"butler", "hela"}},
+			"core": base.Groups["core"],
+		},
+		Skills: map[string]storage.SkillEntry{
+			"butler": base.Skills["butler"],
+			"hela":   base.Skills["hela"],
+		},
+	}
+	remote := &storage.SkillIndex{
+		Groups: base.Groups,
+		Skills: map[string]storage.SkillEntry{
+			"butler": {ID: "butler", Group: "core", CurrentVersion: "v2"},
+			"hela":   base.Skills["hela"],
+		},
+	}
+	merged, conflicts, err := MergeSkillIndex3Way(base, local, remote)
+	if err != nil {
+		t.Fatalf("MergeSkillIndex3Way: %v", err)
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("unexpected conflicts: %v", conflicts)
+	}
+	if len(merged.Groups["work"].Skills) != 2 || merged.Skills["butler"].CurrentVersion != "v2" {
+		t.Fatalf("unexpected merged result: group=%+v skill=%+v", merged.Groups["work"], merged.Skills["butler"])
+	}
+
+	// 2. local 删除 hela，remote 把 hela 加入 work.Skills → fail-closed 报 group:work 冲突
+	localDel := &storage.SkillIndex{
+		Groups: base.Groups,
+		Skills: map[string]storage.SkillEntry{
+			"butler": base.Skills["butler"],
+		},
+	}
+	remoteAddMember := &storage.SkillIndex{
+		Groups: map[string]storage.SkillGroup{
+			"work": {Name: "work", Description: "work", Skills: []string{"butler", "hela"}},
+			"core": base.Groups["core"],
+		},
+		Skills: base.Skills,
+	}
+	_, conflicts2, err := MergeSkillIndex3Way(base, localDel, remoteAddMember)
+	if err != nil {
+		t.Fatalf("MergeSkillIndex3Way dangling member: %v", err)
+	}
+	if len(conflicts2) != 1 || conflicts2[0] != "group:work" {
+		t.Fatalf("conflicts = %v, want [group:work]", conflicts2)
+	}
+
+	// 3. local 把 hela 主组迁到 work，remote 把 hela 加入 work.Skills → 自动清理冗余自引用
+	localMove := &storage.SkillIndex{
+		Groups: base.Groups,
+		Skills: map[string]storage.SkillEntry{
+			"butler": base.Skills["butler"],
+			"hela":   {ID: "hela", Group: "work", CurrentVersion: "v1"},
+		},
+	}
+	merged3, conflicts3, err := MergeSkillIndex3Way(base, localMove, remoteAddMember)
+	if err != nil {
+		t.Fatalf("MergeSkillIndex3Way promote primary: %v", err)
+	}
+	if len(conflicts3) != 0 {
+		t.Fatalf("unexpected conflicts: %v", conflicts3)
+	}
+	if got := merged3.Groups["work"].Skills; len(got) != 1 || got[0] != "butler" {
+		t.Fatalf("work.Skills after primary promotion = %v, want [butler]", got)
+	}
+}

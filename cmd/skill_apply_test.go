@@ -218,7 +218,7 @@ func TestSkillApplyGroupAllAndOverwriteBackup(t *testing.T) {
 	addTestSkill(t, "in-default")
 	skillApplyYes = true
 
-	skillApplyGroup = "work"
+	skillApplyGroups = []string{"work"}
 	c, _, _ := applyCmdWithBuffers()
 	if err := skillApplyCmd.RunE(c, nil); err != nil {
 		t.Fatal(err)
@@ -229,7 +229,7 @@ func TestSkillApplyGroupAllAndOverwriteBackup(t *testing.T) {
 		t.Fatalf("--group work: work=%v default=%v", pathExists(work), pathExists(other))
 	}
 
-	skillApplyGroup, skillApplyAll = "", true
+	skillApplyGroups, skillApplyAll = nil, true
 	c, out, _ := applyCmdWithBuffers()
 	if err := skillApplyCmd.RunE(c, nil); err != nil {
 		t.Fatal(err)
@@ -583,5 +583,70 @@ func TestSkillApplySpecificVersionAndConflict(t *testing.T) {
 	agentsDir, _ := skillTargets(t, "pin-demo")
 	if pathExists(filepath.Join(agentsDir, "v2.txt")) {
 		t.Fatal("apply @v1 must not install v2.txt")
+	}
+}
+
+func TestSkillApplyAndUnapplyCustomMultiGroups(t *testing.T) {
+	newAuditTestProject(t)
+	resetSkillFlags(t)
+	resetSkillApplyFlags(t)
+
+	// alpha 属于 core，beta 属于 tools，gamma 属于 work；把 alpha 加入 work，gamma 加入 ops
+	skillGroup = "core"
+	addTestSkill(t, "alpha")
+	skillGroup = "tools"
+	addTestSkill(t, "beta")
+	skillGroup = "work"
+	addTestSkill(t, "gamma")
+	skillGroup = ""
+
+	skillGrpDescription = "work scene"
+	skillGrpSkills = []string{"alpha"}
+	captureStdout(t, func() {
+		if err := skillGroupAddCmd.RunE(skillGroupAddCmd, []string{"work"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	skillGrpSkills = nil
+	skillGrpDescription = "ops scene"
+	skillGrpSkills = []string{"gamma"}
+	captureStdout(t, func() {
+		if err := skillGroupAddCmd.RunE(skillGroupAddCmd, []string{"ops"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	skillGrpSkills = nil
+
+	skillApplyYes = true
+	skillApplyTargets = []string{"agents"}
+
+	// 1. 不存在组 fail-fast 报错
+	skillApplyGroups = []string{"nonexistent"}
+	c, _, _ := applyCmdWithBuffers()
+	if err := skillApplyCmd.RunE(c, nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected unknown group error, got %v", err)
+	}
+
+	// 2. --group work,ops 同时覆盖主归属 (gamma) 与额外成员 (alpha)，并去重
+	skillApplyGroups = []string{"work,ops", "work"}
+	c, out, _ := applyCmdWithBuffers()
+	if err := skillApplyCmd.RunE(c, nil); err != nil {
+		t.Fatalf("multi-group apply: %v\nout=%s", err, out.String())
+	}
+	alphaAgents, _ := skillTargets(t, "alpha")
+	betaAgents, _ := skillTargets(t, "beta")
+	gammaAgents, _ := skillTargets(t, "gamma")
+	if !pathExists(alphaAgents) || !pathExists(gammaAgents) || pathExists(betaAgents) {
+		t.Fatalf("unexpected apply result: alpha=%v beta=%v gamma=%v", pathExists(alphaAgents), pathExists(betaAgents), pathExists(gammaAgents))
+	}
+
+	// 3. unapply --group work 同步撤回主归属 gamma 与额外成员 alpha
+	skillApplyGroups = []string{"work"}
+	c, out, _ = applyCmdWithBuffers()
+	if err := skillUnapplyCmd.RunE(c, nil); err != nil {
+		t.Fatalf("group unapply: %v\nout=%s", err, out.String())
+	}
+	if pathExists(alphaAgents) || pathExists(gammaAgents) {
+		t.Fatalf("group unapply failed: alpha=%v gamma=%v", pathExists(alphaAgents), pathExists(gammaAgents))
 	}
 }

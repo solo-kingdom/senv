@@ -22,13 +22,13 @@ var (
 	skillUpEditSource string
 	skillUpEditMount  string
 
-	skillCheckUpGroup    string
+	skillCheckUpGroup    []string
 	skillCheckUpAll      bool
 	skillCheckUpNames    []string
 	skillCheckUpJSON     bool
 	skillCheckUpExitCode bool
 
-	skillPullGroup   string
+	skillPullGroup   []string
 	skillPullAll     bool
 	skillPullNames   []string
 	skillPullForce   bool
@@ -131,14 +131,14 @@ func init() {
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditSource, "source", "", "new upstream source (~/... or /... path, or http(s):// URL)")
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditMount, "mount", "", "new mount path (relative directory or '.')")
 
-	skillCheckUpstreamCmd.Flags().StringVar(&skillCheckUpGroup, "group", "", "check skills in this group")
+	skillCheckUpstreamCmd.Flags().StringArrayVar(&skillCheckUpGroup, "group", nil, "check skills in these group(s) (repeatable / comma-separated)")
 	skillCheckUpstreamCmd.Flags().BoolVar(&skillCheckUpAll, "all", false, "check all skills with an upstream configured (default when no selector is given)")
 	skillCheckUpstreamCmd.Flags().StringArrayVar(&skillCheckUpNames, "upstream", nil, "check only the named upstream(s) (requires a single skill id)")
 	skillCheckUpstreamCmd.Flags().BoolVar(&skillCheckUpJSON, "json", false, "output results as JSON")
 	skillCheckUpstreamCmd.Flags().BoolVar(&skillCheckUpExitCode, "exit-code", false, "exit with non-zero status if any skill is outdated, conflicted, or errors")
 	addRefreshFlag(skillCheckUpstreamCmd)
 
-	skillPullCmd.Flags().StringVar(&skillPullGroup, "group", "", "pull every skill with an upstream in this group")
+	skillPullCmd.Flags().StringArrayVar(&skillPullGroup, "group", nil, "pull every skill with an upstream in these group(s) (repeatable / comma-separated)")
 	skillPullCmd.Flags().BoolVar(&skillPullAll, "all", false, "pull every skill with an upstream in the vault")
 	skillPullCmd.Flags().StringArrayVar(&skillPullNames, "upstream", nil, "pull only the named upstream(s) (requires a single skill id)")
 	skillPullCmd.Flags().BoolVar(&skillPullForce, "force", false, "overwrite mounted subtrees that have local modifications (conflict)")
@@ -289,12 +289,13 @@ func runSkillUpstreamRemove(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func selectUpstreamSkills(mgr *skill.Manager, args []string, group string, all bool, requireSelector bool) ([]storage.SkillEntry, int, error) {
+func selectUpstreamSkills(mgr *skill.Manager, args []string, rawGroups []string, all bool, requireSelector bool) ([]storage.SkillEntry, int, error) {
+	groups := splitCommaFlags(rawGroups)
 	selectors := 0
 	if len(args) > 0 {
 		selectors++
 	}
-	if group != "" {
+	if len(groups) > 0 {
 		selectors++
 	}
 	if all {
@@ -327,18 +328,23 @@ func selectUpstreamSkills(mgr *skill.Manager, args []string, group string, all b
 		return out, 0, nil
 	}
 
-	entries, err := mgr.List(group)
+	if len(groups) > 0 {
+		if err := mgr.RequireGroupsExist(groups); err != nil {
+			return nil, 0, err
+		}
+	}
+	listed, _, err := mgr.ListWithPolicy(skill.ListFilter{Groups: groups})
 	if err != nil {
 		return nil, 0, err
 	}
 	var out []storage.SkillEntry
 	skippedNoUpstream := 0
-	for _, e := range entries {
-		if !e.HasUpstreams() {
+	for _, it := range listed {
+		if !it.Entry.HasUpstreams() {
 			skippedNoUpstream++
 			continue
 		}
-		out = append(out, e)
+		out = append(out, it.Entry)
 	}
 	return out, skippedNoUpstream, nil
 }
@@ -356,7 +362,7 @@ func formatUpstreamVersionTransition(res *skill.UpstreamCheckResult) string {
 
 func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 	upFilter := flattenUpstreamNames(skillCheckUpNames)
-	if len(upFilter) > 0 && (skillCheckUpAll || skillCheckUpGroup != "" || len(args) != 1) {
+	if len(upFilter) > 0 && (skillCheckUpAll || len(splitCommaFlags(skillCheckUpGroup)) > 0 || len(args) != 1) {
 		return fmt.Errorf("--upstream can only be used when checking a single skill by id")
 	}
 
@@ -482,10 +488,10 @@ func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 
 func runSkillPull(cmd *cobra.Command, args []string) error {
 	upFilter := flattenUpstreamNames(skillPullNames)
-	if len(upFilter) > 0 && (skillPullAll || skillPullGroup != "" || len(args) != 1) {
+	if len(upFilter) > 0 && (skillPullAll || len(splitCommaFlags(skillPullGroup)) > 0 || len(args) != 1) {
 		return fmt.Errorf("--upstream can only be used when pulling a single skill by id")
 	}
-	if skillPullVersion != "" && (skillPullAll || skillPullGroup != "" || len(args) != 1) {
+	if skillPullVersion != "" && (skillPullAll || len(splitCommaFlags(skillPullGroup)) > 0 || len(args) != 1) {
 		return fmt.Errorf("--version can only be used when pulling a single skill by id")
 	}
 	if skillPullNote != "" {

@@ -69,6 +69,7 @@ type SkillGroup struct {
 	InstallScope   string   `json:"install_scope,omitempty"` // "" | "global" | "project"
 	InstallPath    string   `json:"install_path,omitempty"`  // scope=project 时的推荐根目录（支持 ~ 前缀）
 	Targets        []string `json:"targets,omitempty"`       // 可选：agents / claude
+	Skills         []string `json:"skills,omitempty"`        // 额外归入本组的 skill id 列表（不含主组已为本组的条目）
 }
 
 // SkillVersion 描述一个 skill 的不可变历史版本快照。
@@ -256,6 +257,160 @@ func (idx *SkillIndex) EffectivePolicy(entry SkillEntry) SkillEffectivePolicy {
 		p.TargetsInherited = true
 	}
 	return p
+}
+
+// HasGroup 报告分组是否已存在（default、Groups 中显式登记或被任一条目主归属引用）。
+func (idx *SkillIndex) HasGroup(group string) bool {
+	if group == "" {
+		group = SkillDefaultGroup
+	}
+	if group == SkillDefaultGroup {
+		return true
+	}
+	if idx == nil {
+		return false
+	}
+	if _, ok := idx.Groups[group]; ok {
+		return true
+	}
+	for _, entry := range idx.Skills {
+		if entry.NormalizedGroup() == group {
+			return true
+		}
+	}
+	return false
+}
+
+// GroupExtraMemberIDs 返回额外归入指定分组的 skill id 列表（去重、字典序、不含主归属为该组的条目）。
+func (idx *SkillIndex) GroupExtraMemberIDs(group string) []string {
+	if idx == nil || idx.Groups == nil {
+		return nil
+	}
+	if group == "" {
+		group = SkillDefaultGroup
+	}
+	grp, ok := idx.Groups[group]
+	if !ok || len(grp.Skills) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(grp.Skills))
+	var out []string
+	for _, id := range grp.Skills {
+		if seen[id] {
+			continue
+		}
+		entry, exists := idx.Skills[id]
+		if !exists || entry.NormalizedGroup() == group {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GroupMemberIDs 返回指定分组的全部成员 skill id（主归属 ∪ 额外成员，去重、字典序）。
+func (idx *SkillIndex) GroupMemberIDs(group string) []string {
+	if idx == nil {
+		return nil
+	}
+	if group == "" {
+		group = SkillDefaultGroup
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, entry := range idx.Skills {
+		if entry.NormalizedGroup() == group {
+			seen[entry.ID] = true
+			out = append(out, entry.ID)
+		}
+	}
+	for _, id := range idx.GroupExtraMemberIDs(group) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SkillExtraGroups 返回将 id 纳入额外成员的分组名列表（default 优先，其余按字典序）。
+func (idx *SkillIndex) SkillExtraGroups(id string) []string {
+	if idx == nil || idx.Groups == nil {
+		return nil
+	}
+	entry, ok := idx.Skills[id]
+	if !ok {
+		return nil
+	}
+	primary := entry.NormalizedGroup()
+	var out []string
+	for name, grp := range idx.Groups {
+		if name == primary || len(grp.Skills) == 0 {
+			continue
+		}
+		for _, memberID := range grp.Skills {
+			if memberID == id {
+				out = append(out, name)
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i] == SkillDefaultGroup {
+			return true
+		}
+		if out[j] == SkillDefaultGroup {
+			return false
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// SkillAllGroups 返回 skill 所属全部分组（主分组置首，后接去重排序的额外分组）。
+func (idx *SkillIndex) SkillAllGroups(id string) []string {
+	if idx == nil {
+		return nil
+	}
+	entry, ok := idx.Skills[id]
+	if !ok {
+		return nil
+	}
+	extra := idx.SkillExtraGroups(id)
+	out := make([]string, 0, 1+len(extra))
+	out = append(out, entry.NormalizedGroup())
+	out = append(out, extra...)
+	return out
+}
+
+// SkillInGroup 报告 skill 是否属于指定分组（主归属或额外成员）。
+func (idx *SkillIndex) SkillInGroup(id, group string) bool {
+	if idx == nil {
+		return false
+	}
+	if group == "" {
+		group = SkillDefaultGroup
+	}
+	entry, ok := idx.Skills[id]
+	if !ok {
+		return false
+	}
+	if entry.NormalizedGroup() == group {
+		return true
+	}
+	grp, ok := idx.Groups[group]
+	if !ok {
+		return false
+	}
+	for _, memberID := range grp.Skills {
+		if memberID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // SkillEncryptedFile 返回 (group,id) 对应的规范密文相对路径。
@@ -766,6 +921,42 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		entry.Upstream = ""
 		entry.Upstreams = upstreams
 		normalized.Skills[mapID] = entry
+	}
+
+	groupNames := make([]string, 0, len(normalized.Groups))
+	for name := range normalized.Groups {
+		groupNames = append(groupNames, name)
+	}
+	sort.Strings(groupNames)
+	for _, name := range groupNames {
+		grp := normalized.Groups[name]
+		if len(grp.Skills) == 0 {
+			grp.Skills = nil
+			normalized.Groups[name] = grp
+			continue
+		}
+		seen := make(map[string]bool, len(grp.Skills))
+		var clean []string
+		for _, rawID := range grp.Skills {
+			if err := ValidateSkillID(rawID); err != nil {
+				return nil, fmt.Errorf("skill group %q: %w", name, err)
+			}
+			entry, ok := normalized.Skills[rawID]
+			if !ok {
+				return nil, fmt.Errorf("skill group %q references unknown skill %q", name, rawID)
+			}
+			if entry.NormalizedGroup() == name || seen[rawID] {
+				continue
+			}
+			seen[rawID] = true
+			clean = append(clean, rawID)
+		}
+		sort.Strings(clean)
+		if len(clean) == 0 {
+			clean = nil
+		}
+		grp.Skills = clean
+		normalized.Groups[name] = grp
 	}
 	return normalized, nil
 }
