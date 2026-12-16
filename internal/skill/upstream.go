@@ -15,7 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wii/senv/internal/env"
+	"github.com/wii/senv/internal/ref"
 	"github.com/wii/senv/internal/storage"
+	"github.com/wii/senv/internal/text"
 )
 
 const (
@@ -34,9 +37,10 @@ var ErrUpstreamMissing = errors.New("skill upstream path does not exist on this 
 type UpstreamKind string
 
 const (
-	UpstreamKindNone UpstreamKind = ""
-	UpstreamKindPath UpstreamKind = "path"
-	UpstreamKindHTTP UpstreamKind = "http"
+	UpstreamKindNone     UpstreamKind = ""
+	UpstreamKindPath     UpstreamKind = "path"
+	UpstreamKindHTTP     UpstreamKind = "http"
+	UpstreamKindSkillHub UpstreamKind = "skillhub"
 )
 
 // UpstreamStatus 表示 check-upstream 对单条上游或整条 skill 的检查结论。
@@ -85,6 +89,8 @@ func mergeArchiveDiffs(diffs ...ArchiveDiff) ArchiveDiff {
 type FetchOptions struct {
 	HTTPClient *http.Client
 	HomeDir    string
+	// SecretResolver 解析 {{env:...}} / {{text:...}} 凭据引用；Manager 方法会自动注入默认实现。
+	SecretResolver func(refExpr string) (string, error)
 }
 
 // CheckOptions 控制 CheckUpstreamWithOptions 的检查行为。
@@ -101,23 +107,28 @@ type FetchedUpstream struct {
 	ExecModes     map[string]bool
 	SHA256        string
 	SubtreeSHA256 string
-	// Version 是上游声明的版本（优先 SKILL.md frontmatter，次选 HTTP X-Skill-Version 头）。
+	// Version 是上游声明的版本（优先 SKILL.md frontmatter，次选 SkillHub resolve / HTTP X-Skill-Version）。
 	Version string
+	// Fingerprint 是上游返回的远端内容指纹（如 SkillHub resolve fingerprint）。
+	Fingerprint string
 }
 
 // UpstreamItemCheckResult 描述单个 (name, source, mount) 上游的对账结果。
 type UpstreamItemCheckResult struct {
-	Name            string         `json:"name"`
-	Source          string         `json:"source"`
-	Mount           string         `json:"mount"`
-	Status          UpstreamStatus `json:"status"`
-	UpstreamVersion string         `json:"upstream_version,omitempty"`
-	CurrentSHA256   string         `json:"current_sha256,omitempty"`
-	UpstreamSHA256  string         `json:"upstream_sha256,omitempty"`
-	LastSyncedSHA   string         `json:"last_synced_sha256,omitempty"`
-	LocalModified   bool           `json:"local_modified,omitempty"`
-	Diff            ArchiveDiff    `json:"diff,omitempty"`
-	Error           string         `json:"error,omitempty"`
+	Name                  string         `json:"name"`
+	Source                string         `json:"source"`
+	Mount                 string         `json:"mount"`
+	Auth                  string         `json:"auth,omitempty"`
+	Status                UpstreamStatus `json:"status"`
+	UpstreamVersion       string         `json:"upstream_version,omitempty"`
+	UpstreamFingerprint   string         `json:"upstream_fingerprint,omitempty"`
+	CurrentSHA256         string         `json:"current_sha256,omitempty"`
+	UpstreamSHA256        string         `json:"upstream_sha256,omitempty"`
+	LastSyncedSHA         string         `json:"last_synced_sha256,omitempty"`
+	LastSyncedFingerprint string         `json:"last_synced_fingerprint,omitempty"`
+	LocalModified         bool           `json:"local_modified,omitempty"`
+	Diff                  ArchiveDiff    `json:"diff,omitempty"`
+	Error                 string         `json:"error,omitempty"`
 
 	fetchedFiles map[string][]byte
 	fetchedExec  map[string]bool
@@ -190,11 +201,14 @@ type UpstreamPullResult struct {
 	Entry            *storage.SkillEntry `json:"-"`
 }
 
-// ClassifyUpstream 判断已校验的 upstream 属于本地路径还是 HTTP(S) URL。
+// ClassifyUpstream 判断已校验的 upstream 属于本地路径、HTTP(S) URL 还是 SkillHub 上游。
 func ClassifyUpstream(upstream string) UpstreamKind {
 	p := strings.TrimSpace(upstream)
 	if p == "" {
 		return UpstreamKindNone
+	}
+	if isSkillHubURI(p) || isSkillHubResolveHTTPURL(p) {
+		return UpstreamKindSkillHub
 	}
 	lower := strings.ToLower(p)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
@@ -228,32 +242,37 @@ func isInternalUpstreamHost(host string) bool {
 }
 
 // ValidateUpstreamAccess 校验上游源的语法与传输安全策略：
-//   - https:// 始终放行；
-//   - http:// 仅放行内网/本机地址，公网明文 http 须设 SENV_ALLOW_INSECURE_HTTP=1 豁免（并打 stderr 警告）；
+//   - https://、skillhub://、skillhub+https:// 始终放行；
+//   - http://、skillhub+http:// 仅放行内网/本机地址，公网明文须设 SENV_ALLOW_INSECURE_HTTP=1 豁免（并打 stderr 警告）；
 //   - 本地路径遵循 storage.ValidateSkillUpstream 校验。
 func ValidateUpstreamAccess(raw string) (string, error) {
 	norm, err := storage.ValidateSkillUpstream(raw)
 	if err != nil || norm == "" {
 		return norm, err
 	}
-	if ClassifyUpstream(norm) != UpstreamKindHTTP {
+	kind := ClassifyUpstream(norm)
+	if kind != UpstreamKindHTTP && kind != UpstreamKindSkillHub {
 		return norm, nil
 	}
 	u, err := url.Parse(norm)
 	if err != nil {
 		return "", fmt.Errorf("invalid skill upstream URL %q: %w", raw, err)
 	}
-	if u.Scheme == "https" {
+	switch u.Scheme {
+	case "https", "skillhub", "skillhub+https":
 		return norm, nil
+	case "http", "skillhub+http":
+		if isInternalUpstreamHost(u.Hostname()) {
+			return norm, nil
+		}
+		if os.Getenv(allowInsecureUpstreamHTTPEnv) == "1" {
+			fmt.Fprintf(os.Stderr, "⚠ skill upstream: %s 使用明文 http (%s=1 豁免)\n", norm, allowInsecureUpstreamHTTPEnv)
+			return norm, nil
+		}
+		return "", fmt.Errorf("skill upstream %q uses plaintext http on a non-internal host; use https or set %s=1", norm, allowInsecureUpstreamHTTPEnv)
+	default:
+		return "", fmt.Errorf("invalid skill upstream URL %q: unsupported scheme %q", raw, u.Scheme)
 	}
-	if isInternalUpstreamHost(u.Hostname()) {
-		return norm, nil
-	}
-	if os.Getenv(allowInsecureUpstreamHTTPEnv) == "1" {
-		fmt.Fprintf(os.Stderr, "⚠ skill upstream: %s 使用明文 http (%s=1 豁免)\n", norm, allowInsecureUpstreamHTTPEnv)
-		return norm, nil
-	}
-	return "", fmt.Errorf("skill upstream %q uses plaintext http on a non-internal host; use https or set %s=1", norm, allowInsecureUpstreamHTTPEnv)
 }
 
 func expandUpstreamPath(homeDir, raw string) (string, error) {
@@ -302,8 +321,9 @@ func FetchUpstreamSpec(ctx context.Context, parentID string, spec storage.SkillU
 	}
 
 	var (
-		archive   []byte
-		headerVer string
+		archive     []byte
+		headerVer   string
+		fingerprint string
 	)
 	switch ClassifyUpstream(normSource) {
 	case UpstreamKindPath:
@@ -322,20 +342,37 @@ func FetchUpstreamSpec(ctx context.Context, parentID string, spec storage.SkillU
 			return nil, fmt.Errorf("pack upstream %q: %w", normSource, err)
 		}
 	case UpstreamKindHTTP:
-		body, hdrVer, err := fetchUpstreamHTTP(ctx, normSource, opts.HTTPClient)
+		body, ct, hdrVer, err := fetchUpstreamHTTP(ctx, normSource, normSpec, opts)
 		if err != nil {
 			return nil, err
 		}
 		headerVer = hdrVer
-		archive, err = PackSingleSkillMD(body)
+		archive, err = packDownloadedBytes(body, ct)
 		if err != nil {
 			return nil, fmt.Errorf("pack upstream %q: %w", normSource, err)
 		}
+	case UpstreamKindSkillHub:
+		resolved, err := resolveSkillHub(ctx, normSource, normSpec, opts)
+		if err != nil {
+			return nil, err
+		}
+		archive, headerVer, err = downloadSkillHubArchive(ctx, resolved, normSpec, opts)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint = resolved.Fingerprint
 	default:
 		return nil, fmt.Errorf("unsupported upstream %q", spec.Source)
 	}
 
-	var parsed *Archive
+	return finalizeFetchedUpstream(parentID, normSource, normSpec, archive, headerVer, fingerprint)
+}
+
+func finalizeFetchedUpstream(parentID, normSource string, normSpec storage.SkillUpstream, archive []byte, headerVer, fingerprint string) (*FetchedUpstream, error) {
+	var (
+		parsed *Archive
+		err    error
+	)
 	if normSpec.IsRoot() {
 		parsed, err = Validate(archive, parentID)
 		if err != nil {
@@ -382,61 +419,90 @@ func FetchUpstreamSpec(ctx context.Context, parentID string, spec storage.SkillU
 		SHA256:        sha256Hex(archive),
 		SubtreeSHA256: SubtreeHash(files, execModes),
 		Version:       ver,
+		Fingerprint:   fingerprint,
 	}, nil
 }
 
-func fetchUpstreamHTTP(ctx context.Context, rawURL string, customClient *http.Client) ([]byte, string, error) {
+func fetchUpstreamHTTP(ctx context.Context, rawURL string, spec storage.SkillUpstream, opts FetchOptions) ([]byte, string, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	baseClient := customClient
-	if baseClient == nil {
-		baseClient = &http.Client{Timeout: defaultUpstreamHTTPTimeout}
+	targetURL, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("parse upstream URL %q: %w", rawURL, err)
 	}
-	// 克隆 client 并注入 CheckRedirect，确保重定向目标不降级为公网明文 HTTP 或携带 userinfo。
-	client := *baseClient
-	origCheckRedirect := baseClient.CheckRedirect
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= maxUpstreamRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxUpstreamRedirects)
-		}
-		if _, err := ValidateUpstreamAccess(req.URL.String()); err != nil {
-			return fmt.Errorf("redirect target rejected: %w", err)
-		}
-		if origCheckRedirect != nil {
-			return origCheckRedirect(req, via)
-		}
-		return nil
+	authHdr, authVal, err := resolveUpstreamAuth(spec, opts)
+	if err != nil {
+		return nil, "", "", err
 	}
+
+	client := newUpstreamHTTPClient(opts.HTTPClient, targetURL, authHdr)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("build upstream request: %w", err)
+		return nil, "", "", fmt.Errorf("build upstream request: %w", err)
 	}
-	req.Header.Set("Accept", "text/markdown, text/plain;q=0.9, */*;q=0.1")
+	req.Header.Set("Accept", "text/markdown, text/plain;q=0.9, application/zip;q=0.8, application/octet-stream;q=0.5, */*;q=0.1")
+	if authHdr != "" {
+		req.Header.Set(authHdr, authVal)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("fetch upstream %q: %w", rawURL, err)
+		return nil, "", "", fmt.Errorf("fetch upstream %q: %w", rawURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("fetch upstream %q: HTTP %d %s", rawURL, resp.StatusCode, resp.Status)
+		return nil, "", "", fmt.Errorf("fetch upstream %q: HTTP %d %s", rawURL, resp.StatusCode, resp.Status)
 	}
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
-		return nil, "", fmt.Errorf("fetch upstream %q: unexpected Content-Type %q (expected Markdown/text)", rawURL, resp.Header.Get("Content-Type"))
+		return nil, "", "", fmt.Errorf("fetch upstream %q: unexpected Content-Type %q (expected Markdown/text or zip archive)", rawURL, resp.Header.Get("Content-Type"))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxUncompressedArchiveBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("read upstream %q: %w", rawURL, err)
+		return nil, "", "", fmt.Errorf("read upstream %q: %w", rawURL, err)
 	}
 	if len(body) > MaxUncompressedArchiveBytes {
-		return nil, "", errUncompressedTooLarge(int64(len(body)))
+		return nil, "", "", errUncompressedTooLarge(int64(len(body)))
 	}
-	return body, strings.TrimSpace(resp.Header.Get("X-Skill-Version")), nil
+	return body, ct, strings.TrimSpace(resp.Header.Get("X-Skill-Version")), nil
+}
+
+type skillVaultRefGetter struct {
+	env  *env.Manager
+	text *text.Manager
+}
+
+func (g skillVaultRefGetter) GetEnvValue(group, key string) (string, error) {
+	return g.env.Get(group, key)
+}
+
+func (g skillVaultRefGetter) GetTextValue(group, key string) (string, error) {
+	return g.text.Get(group, key)
+}
+
+func (m *Manager) withDefaultFetchOptions(opts FetchOptions) FetchOptions {
+	if opts.SecretResolver != nil || m == nil || m.storage == nil {
+		return opts
+	}
+	opts.SecretResolver = func(refExpr string) (string, error) {
+		key, err := m.cryptoKey()
+		if err != nil {
+			return "", fmt.Errorf("unlock vault for upstream auth: %w", err)
+		}
+		getter := skillVaultRefGetter{
+			env:  env.NewManagerWithKey(m.storage, key),
+			text: text.NewManagerWithKey(m.storage, key),
+		}
+		return ref.Resolve(refExpr, getter, ref.ResolveOptions{
+			Loose:        false,
+			CurrentGroup: storage.SkillDefaultGroup,
+		})
+	}
+	return opts
 }
 
 // DiffArchives 比较两个归档的内容与文件可执行位差异。
@@ -592,14 +658,17 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 		res.Upstream = selected[0].Source
 	}
 
+	fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
 	items := make([]UpstreamItemCheckResult, 0, len(selected))
 	var combinedDiffs []ArchiveDiff
 	for _, spec := range selected {
 		item := UpstreamItemCheckResult{
-			Name:          spec.Name,
-			Source:        spec.Source,
-			Mount:         spec.Mount,
-			LastSyncedSHA: spec.LastSyncedSHA256,
+			Name:                  spec.Name,
+			Source:                spec.Source,
+			Mount:                 spec.Mount,
+			Auth:                  spec.Auth,
+			LastSyncedSHA:         spec.LastSyncedSHA256,
+			LastSyncedFingerprint: spec.LastSyncedFingerprint,
 		}
 		curSub, curExec, subErr := ExtractSubtree(currentArchive, spec.Mount)
 		if subErr != nil {
@@ -611,7 +680,39 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 		curHash := SubtreeHash(curSub, curExec)
 		item.CurrentSHA256 = curHash
 
-		fetched, fetchErr := FetchUpstreamSpec(ctx, entry.ID, spec, opts.Fetch)
+		var (
+			fetched  *FetchedUpstream
+			fetchErr error
+		)
+		if ClassifyUpstream(spec.Source) == UpstreamKindSkillHub {
+			normSpec, normErr := storage.NormalizeSkillUpstream(spec)
+			if normErr != nil {
+				fetchErr = normErr
+			} else if normSource, accErr := ValidateUpstreamAccess(normSpec.Source); accErr != nil {
+				fetchErr = accErr
+			} else if resolved, resErr := resolveSkillHub(ctx, normSource, normSpec, fetchOpts); resErr != nil {
+				fetchErr = resErr
+			} else if resolved.Fingerprint != "" && spec.LastSyncedFingerprint != "" &&
+				resolved.Fingerprint == spec.LastSyncedFingerprint &&
+				spec.LastSyncedSHA256 != "" && curHash == spec.LastSyncedSHA256 {
+				// 远端 fingerprint 与本地挂载子树均未变化：跳过 zip 下载直接判 up-to-date。
+				item.Status = UpstreamUpToDate
+				item.UpstreamVersion = resolved.Version
+				item.UpstreamFingerprint = resolved.Fingerprint
+				item.UpstreamSHA256 = curHash
+				items = append(items, item)
+				continue
+			} else {
+				archiveBytes, hdrVer, dlErr := downloadSkillHubArchive(ctx, resolved, normSpec, fetchOpts)
+				if dlErr != nil {
+					fetchErr = dlErr
+				} else {
+					fetched, fetchErr = finalizeFetchedUpstream(entry.ID, normSource, normSpec, archiveBytes, hdrVer, resolved.Fingerprint)
+				}
+			}
+		} else {
+			fetched, fetchErr = FetchUpstreamSpec(ctx, entry.ID, spec, fetchOpts)
+		}
 		if fetchErr != nil {
 			if errors.Is(fetchErr, ErrUpstreamMissing) {
 				item.Status = UpstreamMissing
@@ -623,6 +724,7 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 			continue
 		}
 		item.UpstreamVersion = fetched.Version
+		item.UpstreamFingerprint = fetched.Fingerprint
 		item.UpstreamSHA256 = fetched.SubtreeSHA256
 		item.fetchedFiles = fetched.Files
 		item.fetchedExec = fetched.ExecModes
@@ -825,6 +927,7 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 			}
 			updatedUpstreams[idx].LastSyncedSHA256 = item.UpstreamSHA256
 			updatedUpstreams[idx].LastSyncedVersion = item.UpstreamVersion
+			updatedUpstreams[idx].LastSyncedFingerprint = item.UpstreamFingerprint
 			appliedNames = append(appliedNames, spec.Name)
 			if item.UpstreamVersion != "" {
 				noteLabels = append(noteLabels, spec.Name+"@"+item.UpstreamVersion)

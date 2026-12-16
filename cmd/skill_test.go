@@ -37,13 +37,13 @@ func resetSkillFlags(t *testing.T) {
 		skillAddDefault, skillAddNoDefault = false, false
 		skillAddScope, skillAddInstallPath, skillAddTargets = "", "", nil
 		skillAddExtra, skillAddExtraFile = "", ""
-		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount = "", "", ""
+		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount, skillAddUpstreamAuth, skillAddUpstreamAuthHeader = "", "", "", "", ""
 		skillAddVersion, skillAddNote = "", ""
 		skillEditGroup, skillEditAddGroups, skillEditRemoveGroups = "", nil, nil
 		skillEditDescription, skillEditDefault = "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
-		skillEditUpstream, skillEditUpstreamMount = "", ""
+		skillEditUpstream, skillEditUpstreamMount, skillEditUpstreamAuth, skillEditUpstreamAuthHeader = "", "", "", ""
 		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON = nil, false, "", false
 		skillVersionListJSON = false
 		skillGrpListJSON, skillGrpShowJSON = false, false
@@ -51,8 +51,8 @@ func resetSkillFlags(t *testing.T) {
 		skillGrpScope, skillGrpInstallPath, skillGrpTargets = "", "", nil
 		skillGrpSkills, skillGrpDeleteForce, skillGrpMemberClear = nil, false, false
 		skillUpstreamFetchOpts = skill.FetchOptions{}
-		skillUpListJSON, skillUpAddMount, skillUpAddPull, skillUpAddForce = false, "", false, false
-		skillUpEditSource, skillUpEditMount = "", ""
+		skillUpListJSON, skillUpAddMount, skillUpAddAuth, skillUpAddAuthHeader, skillUpAddPull, skillUpAddForce = false, "", "", "", false, false
+		skillUpEditSource, skillUpEditMount, skillUpEditAuth, skillUpEditAuthHeader = "", "", "", ""
 		skillCheckUpGroup, skillCheckUpAll, skillCheckUpNames, skillCheckUpJSON, skillCheckUpExitCode = nil, false, nil, false, false
 		skillPullGroup, skillPullAll, skillPullNames, skillPullForce, skillPullDryRun, skillPullYes = nil, false, nil, false, false, false
 		skillPullVersion, skillPullNote = "", ""

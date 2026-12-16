@@ -65,10 +65,12 @@ type AddOptions struct {
 	Targets        []string
 	ExtraInfo      string
 	ExtraInfoSet   bool                    // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
-	Upstream       string                  // 单上游快捷入口：本地路径（~/... 或绝对路径）或 http(s) URL
-	UpstreamName   string                  // 配合 Upstream 使用的上游名称（缺省为 ID）
-	UpstreamMount  string                  // 配合 Upstream 使用的挂载路径（缺省为 references/<name>；"." 为单根模式）
-	UpstreamSet    bool                    // Force 替换时：true 则按本次传入覆盖上游配置
+	Upstream           string                  // 单上游快捷入口：本地路径（~/... 或绝对路径）、http(s) URL 或 skillhub:// URI
+	UpstreamName       string                  // 配合 Upstream 使用的上游名称（缺省为 ID）
+	UpstreamMount      string                  // 配合 Upstream 使用的挂载路径（缺省为 references/<name>；"." 为单根模式）
+	UpstreamAuth       string                  // 配合 Upstream 使用的凭据引用（{{env:group:key}} / {{text:group:key}} / env:VAR）
+	UpstreamAuthHeader string                  // 配合 UpstreamAuth 使用的自定义 HTTP 头名（默认 Authorization Bearer）
+	UpstreamSet        bool                    // Force 替换时：true 则按本次传入覆盖上游配置
 	Upstreams      []storage.SkillUpstream // 多上游显式列表（优先级高于 Upstream 单字段）
 	UpstreamsSet   bool                    // Force 替换时：false 且 Upstreams 为空则保留原上游列表
 	Fetch          FetchOptions
@@ -95,9 +97,21 @@ type EditOptions struct {
 	Targets           []string // TargetsSet=true 且为空表示清除回继承
 	ExtraInfoSet      bool
 	ExtraInfo         string // ExtraInfoSet=true 且为空串表示清空扩展信息
-	UpstreamSet       bool
-	Upstream          string // UpstreamSet=true 且为空串表示清空全部上游；单上游时快捷修改 source
-	UpstreamMount     string // 配合单上游首次绑定时指定 mount（缺省为 references/<id>）
+	UpstreamSet           bool
+	Upstream              string // UpstreamSet=true 且为空串表示清空全部上游；单上游时快捷修改 source
+	UpstreamMount         string // 配合单上游首次绑定时指定 mount（缺省为 references/<id>）
+	UpstreamAuthSet       bool
+	UpstreamAuth          string // 单上游时快捷修改 auth（空串表示清空）
+	UpstreamAuthHeaderSet bool
+	UpstreamAuthHeader    string // 单上游时快捷修改 auth_header（空串表示回默认 Authorization）
+}
+
+// EditUpstreamOptions 控制 EditUpstreamWithOptions 的字段更新（nil 表示保持原值）。
+type EditUpstreamOptions struct {
+	Source     *string
+	Mount      *string
+	Auth       *string // 指向 "" 表示清空 auth（未同时指定 AuthHeader 时一并清空 auth_header）
+	AuthHeader *string // 指向 "" 表示恢复默认 Authorization Bearer
 }
 
 // GroupOptions 是 AddGroup 的参数。
@@ -221,9 +235,11 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 			upMount = storage.DefaultSkillUpstreamMount(upName)
 		}
 		resolvedUpstreams = []storage.SkillUpstream{{
-			Name:   upName,
-			Source: opts.Upstream,
-			Mount:  upMount,
+			Name:       upName,
+			Source:     opts.Upstream,
+			Mount:      upMount,
+			Auth:       opts.UpstreamAuth,
+			AuthHeader: opts.UpstreamAuthHeader,
 		}}
 		opts.UpstreamsSet = true
 	} else if len(resolvedUpstreams) > 0 {
@@ -293,8 +309,9 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 			fmVer = normVer
 		}
 	case len(opts.Upstreams) > 0:
+		fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
 		if len(opts.Upstreams) == 1 && opts.Upstreams[0].IsRoot() {
-			fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[0], opts.Fetch)
+			fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[0], fetchOpts)
 			if err != nil {
 				return nil, err
 			}
@@ -302,6 +319,7 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 			fmVer = fetched.Version
 			opts.Upstreams[0].LastSyncedSHA256 = fetched.SubtreeSHA256
 			opts.Upstreams[0].LastSyncedVersion = fetched.Version
+			opts.Upstreams[0].LastSyncedFingerprint = fetched.Fingerprint
 		} else {
 			stub := BuildStubRootSkillMD(opts.ID, opts.Description, opts.Upstreams)
 			archive, err = PackSingleSkillMD(stub)
@@ -309,7 +327,7 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 				return nil, err
 			}
 			for i := range opts.Upstreams {
-				fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[i], opts.Fetch)
+				fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[i], fetchOpts)
 				if err != nil {
 					return nil, err
 				}
@@ -319,6 +337,7 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 				}
 				opts.Upstreams[i].LastSyncedSHA256 = fetched.SubtreeSHA256
 				opts.Upstreams[i].LastSyncedVersion = fetched.Version
+				opts.Upstreams[i].LastSyncedFingerprint = fetched.Fingerprint
 			}
 			if _, err := Validate(archive, opts.ID); err != nil {
 				return nil, err
@@ -739,6 +758,22 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 			newUpstreamMount = m
 		}
 	}
+	var newUpstreamAuth string
+	if opts.UpstreamAuthSet {
+		a, err := storage.ValidateSkillUpstreamAuth(opts.UpstreamAuth)
+		if err != nil {
+			return nil, err
+		}
+		newUpstreamAuth = a
+	}
+	var newUpstreamAuthHeader string
+	if opts.UpstreamAuthHeaderSet {
+		h, err := storage.ValidateSkillUpstreamAuthHeader(opts.UpstreamAuthHeader)
+		if err != nil {
+			return nil, err
+		}
+		newUpstreamAuthHeader = h
+	}
 
 	var result *storage.SkillEntry
 	err = m.mutate(func(locked *Manager) error {
@@ -783,32 +818,61 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		if opts.ExtraInfoSet {
 			updated.ExtraInfo = newExtra
 		}
-		if opts.UpstreamSet {
+		if opts.UpstreamSet || opts.UpstreamAuthSet || opts.UpstreamAuthHeaderSet {
 			updated.Upstream = ""
-			if newUpstream == "" {
+			if opts.UpstreamSet && newUpstream == "" {
 				updated.Upstreams = nil
 			} else {
 				curUps := existing.EffectiveUpstreams()
 				switch len(curUps) {
 				case 0:
+					if !opts.UpstreamSet || newUpstream == "" {
+						return fmt.Errorf("skill %q has no upstream configured; pass --upstream <source> or use 'senv skill upstream add'", opts.ID)
+					}
 					mnt := newUpstreamMount
 					if mnt == "" {
 						mnt = storage.DefaultSkillUpstreamMount(opts.ID)
 					}
-					updated.Upstreams = []storage.SkillUpstream{{
-						Name:   opts.ID,
-						Source: newUpstream,
-						Mount:  mnt,
-					}}
+					u := storage.SkillUpstream{
+						Name:       opts.ID,
+						Source:     newUpstream,
+						Mount:      mnt,
+						Auth:       newUpstreamAuth,
+						AuthHeader: newUpstreamAuthHeader,
+					}
+					validated, err := storage.ValidateSkillUpstreams([]storage.SkillUpstream{u})
+					if err != nil {
+						return err
+					}
+					updated.Upstreams = validated
 				case 1:
 					u := curUps[0]
-					u.Source = newUpstream
-					if newUpstreamMount != "" && newUpstreamMount != u.Mount {
-						u.Mount = newUpstreamMount
-						u.LastSyncedSHA256 = ""
-						u.LastSyncedVersion = ""
+					if opts.UpstreamSet {
+						if u.Source != newUpstream {
+							u.Source = newUpstream
+							u.LastSyncedFingerprint = ""
+						}
+						if newUpstreamMount != "" && newUpstreamMount != u.Mount {
+							u.Mount = newUpstreamMount
+							u.LastSyncedSHA256 = ""
+							u.LastSyncedVersion = ""
+							u.LastSyncedFingerprint = ""
+						}
 					}
-					updated.Upstreams = []storage.SkillUpstream{u}
+					if opts.UpstreamAuthSet {
+						u.Auth = newUpstreamAuth
+						if u.Auth == "" && !opts.UpstreamAuthHeaderSet {
+							u.AuthHeader = ""
+						}
+					}
+					if opts.UpstreamAuthHeaderSet {
+						u.AuthHeader = newUpstreamAuthHeader
+					}
+					validated, err := storage.ValidateSkillUpstreams([]storage.SkillUpstream{u})
+					if err != nil {
+						return err
+					}
+					updated.Upstreams = validated
 				default:
 					return fmt.Errorf("skill %q has %d upstreams; use 'senv skill upstream' to add/edit/remove them (or pass --upstream clear to remove all)", opts.ID, len(curUps))
 				}
@@ -953,9 +1017,17 @@ func (m *Manager) AddUpstream(id string, spec storage.SkillUpstream) (*storage.S
 	return result, nil
 }
 
-// EditUpstream 修改指定 skill 中名为 name 的上游的 source 和/或 mount；
-// 若 mount 变更，自动清除该上游的 LastSyncedSHA256 与 LastSyncedVersion 以便按新子树对账。
+// EditUpstream 修改指定 skill 中名为 name 的上游的 source 和/或 mount（保留向后兼容签名）。
 func (m *Manager) EditUpstream(id, name string, source *string, mount *string) (*storage.SkillEntry, error) {
+	return m.EditUpstreamWithOptions(id, name, EditUpstreamOptions{
+		Source: source,
+		Mount:  mount,
+	})
+}
+
+// EditUpstreamWithOptions 修改指定 skill 中名为 name 的上游的 source / mount / auth / auth_header；
+// 若 source 变更则清除 LastSyncedFingerprint，若 mount 变更则清除全部同步水位以便按新子树对账。
+func (m *Manager) EditUpstreamWithOptions(id, name string, opts EditUpstreamOptions) (*storage.SkillEntry, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
 		return nil, err
 	}
@@ -963,12 +1035,12 @@ func (m *Manager) EditUpstream(id, name string, source *string, mount *string) (
 	if err != nil {
 		return nil, err
 	}
-	if source == nil && mount == nil {
-		return nil, fmt.Errorf("at least one of --source or --mount is required")
+	if opts.Source == nil && opts.Mount == nil && opts.Auth == nil && opts.AuthHeader == nil {
+		return nil, fmt.Errorf("at least one of --source, --mount, --auth, or --auth-header is required")
 	}
 	var newSrc string
-	if source != nil {
-		s, err := ValidateUpstreamAccess(*source)
+	if opts.Source != nil {
+		s, err := ValidateUpstreamAccess(*opts.Source)
 		if err != nil {
 			return nil, err
 		}
@@ -978,12 +1050,28 @@ func (m *Manager) EditUpstream(id, name string, source *string, mount *string) (
 		newSrc = s
 	}
 	var newMount string
-	if mount != nil {
-		mt, err := storage.ValidateSkillUpstreamMount(*mount)
+	if opts.Mount != nil {
+		mt, err := storage.ValidateSkillUpstreamMount(*opts.Mount)
 		if err != nil {
 			return nil, err
 		}
 		newMount = mt
+	}
+	var newAuth string
+	if opts.Auth != nil {
+		a, err := storage.ValidateSkillUpstreamAuth(*opts.Auth)
+		if err != nil {
+			return nil, err
+		}
+		newAuth = a
+	}
+	var newAuthHeader string
+	if opts.AuthHeader != nil {
+		h, err := storage.ValidateSkillUpstreamAuthHeader(*opts.AuthHeader)
+		if err != nil {
+			return nil, err
+		}
+		newAuthHeader = h
 	}
 
 	var result *storage.SkillEntry
@@ -1011,13 +1099,24 @@ func (m *Manager) EditUpstream(id, name string, source *string, mount *string) (
 		if found < 0 {
 			return fmt.Errorf("upstream %q not found on skill %q", normName, id)
 		}
-		if source != nil {
+		if opts.Source != nil && ups[found].Source != newSrc {
 			ups[found].Source = newSrc
+			ups[found].LastSyncedFingerprint = ""
 		}
-		if mount != nil && ups[found].Mount != newMount {
+		if opts.Mount != nil && ups[found].Mount != newMount {
 			ups[found].Mount = newMount
 			ups[found].LastSyncedSHA256 = ""
 			ups[found].LastSyncedVersion = ""
+			ups[found].LastSyncedFingerprint = ""
+		}
+		if opts.Auth != nil {
+			ups[found].Auth = newAuth
+			if newAuth == "" && opts.AuthHeader == nil {
+				ups[found].AuthHeader = ""
+			}
+		}
+		if opts.AuthHeader != nil {
+			ups[found].AuthHeader = newAuthHeader
 		}
 		validated, err := storage.ValidateSkillUpstreams(ups)
 		if err != nil {

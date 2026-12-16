@@ -42,24 +42,28 @@ var (
 	skillAddTargets       []string
 	skillAddExtra         string
 	skillAddExtraFile     string
-	skillAddUpstream      string
-	skillAddUpstreamName  string
-	skillAddUpstreamMount string
-	skillAddVersion       string
-	skillAddNote          string
+	skillAddUpstream           string
+	skillAddUpstreamName       string
+	skillAddUpstreamMount      string
+	skillAddUpstreamAuth       string
+	skillAddUpstreamAuthHeader string
+	skillAddVersion            string
+	skillAddNote               string
 
-	skillEditGroup         string
-	skillEditAddGroups     []string
-	skillEditRemoveGroups  []string
-	skillEditDescription   string
-	skillEditDefault       string
-	skillEditScope         string
-	skillEditInstallPath   string
-	skillEditTargets       []string
-	skillEditExtra         string
-	skillEditExtraFile     string
-	skillEditUpstream      string
-	skillEditUpstreamMount string
+	skillEditGroup              string
+	skillEditAddGroups          []string
+	skillEditRemoveGroups       []string
+	skillEditDescription        string
+	skillEditDefault            string
+	skillEditScope              string
+	skillEditInstallPath        string
+	skillEditTargets            []string
+	skillEditExtra              string
+	skillEditExtraFile          string
+	skillEditUpstream           string
+	skillEditUpstreamMount      string
+	skillEditUpstreamAuth       string
+	skillEditUpstreamAuthHeader string
 
 	skillListGroups      []string
 	skillListDefaultOnly bool
@@ -232,10 +236,12 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			Targets:        skillAddTargets,
 			ExtraInfo:      extraVal,
 			ExtraInfoSet:   extraSet,
-			Upstream:       skillAddUpstream,
-			UpstreamName:   skillAddUpstreamName,
-			UpstreamMount:  skillAddUpstreamMount,
-			UpstreamSet:    upstreamSet,
+			Upstream:           skillAddUpstream,
+			UpstreamName:       skillAddUpstreamName,
+			UpstreamMount:      skillAddUpstreamMount,
+			UpstreamAuth:       skillAddUpstreamAuth,
+			UpstreamAuthHeader: skillAddUpstreamAuthHeader,
+			UpstreamSet:        upstreamSet,
 			Fetch:          skillUpstreamFetchOpts,
 			Version:        skillAddVersion,
 			Note:           skillAddNote,
@@ -342,8 +348,22 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 		} else if cmd.Flags().Changed("mount") {
 			return fmt.Errorf("--mount on 'skill edit' requires --upstream (or use 'senv skill upstream edit <id> <name> --mount <path>')")
 		}
+		if cmd.Flags().Changed("upstream-auth") {
+			opts.UpstreamAuthSet = true
+			if !isInheritToken(skillEditUpstreamAuth) {
+				opts.UpstreamAuth = skillEditUpstreamAuth
+			}
+			changed++
+		}
+		if cmd.Flags().Changed("upstream-auth-header") {
+			opts.UpstreamAuthHeaderSet = true
+			if !isInheritToken(skillEditUpstreamAuthHeader) {
+				opts.UpstreamAuthHeader = skillEditUpstreamAuthHeader
+			}
+			changed++
+		}
 		if changed == 0 {
-			return fmt.Errorf("specify at least one field to edit (--group, --add-group, --remove-group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream)")
+			return fmt.Errorf("specify at least one field to edit (--group, --add-group, --remove-group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream, --upstream-auth, --upstream-auth-header)")
 		}
 		mgr, err := getSkillManager()
 		if err != nil {
@@ -568,6 +588,9 @@ var skillShowCmd = &cobra.Command{
 			fmt.Printf("Upstreams (%d):\n", len(ups))
 			for _, u := range ups {
 				line := fmt.Sprintf("  - %s [%s] <- %s", u.Name, u.Mount, u.Source)
+				if tag := formatUpstreamAuthTag(u); tag != "" {
+					line += " " + tag
+				}
 				if u.LastSyncedVersion != "" {
 					line += " (synced: " + u.LastSyncedVersion + ")"
 				}
@@ -1169,9 +1192,11 @@ func init() {
 	skillAddCmd.Flags().StringArrayVar(&skillAddTargets, "target", nil, "target roots: agents, claude, or all (omitted = inherit group)")
 	skillAddCmd.Flags().StringVar(&skillAddExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (do not put secrets)")
 	skillAddCmd.Flags().StringVar(&skillAddExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
-	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /... dir/file, or http(s)://.../skill.md)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /..., http(s):// URL, or skillhub[+http|+https]:// URI)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamName, "upstream-name", "", "name for the upstream binding (default: skill id)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamMount, "mount", "", "mount path for --upstream (default: references/<name>; use '.' for root mirror)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstreamAuth, "upstream-auth", "", "secret reference for --upstream ({{env:group:key}}, {{text:group:key}}, or env:VAR_NAME)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstreamAuthHeader, "upstream-auth-header", "", "custom HTTP auth header name for --upstream-auth (default: Authorization Bearer)")
 	skillAddCmd.Flags().StringVar(&skillAddVersion, "version", "", "explicit version label (overrides SKILL.md frontmatter)")
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
@@ -1187,8 +1212,10 @@ func init() {
 	skillEditCmd.Flags().StringArrayVar(&skillEditTargets, "target", nil, "agents, claude, all, or inherit")
 	skillEditCmd.Flags().StringVar(&skillEditExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (empty/clear to remove)")
 	skillEditCmd.Flags().StringVar(&skillEditExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
-	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, http(s) URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, http(s)/skillhub URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamMount, "mount", "", "mount path when binding a single upstream via --upstream (default: references/<id>; '.' for root)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuth, "upstream-auth", "", "secret reference for single upstream ({{env:group:key}}, {{text:group:key}}, env:VAR_NAME, or clear)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuthHeader, "upstream-auth-header", "", "custom HTTP auth header name for single upstream (or clear for Authorization Bearer)")
 
 	skillListCmd.Flags().StringArrayVar(&skillListGroups, "group", nil, "filter by group(s) (primary + extra members; repeatable / comma-separated)")
 	skillListCmd.Flags().BoolVar(&skillListDefaultOnly, "default", false, "only list skills with effective default_install=true")

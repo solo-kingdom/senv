@@ -890,3 +890,130 @@ func TestSkillGroupMembersNormalizationAndQueries(t *testing.T) {
 		t.Fatal("expected invalid skill id error, got nil")
 	}
 }
+
+func TestSkillUpstreamSkillHubAndAuthValidation(t *testing.T) {
+	validSources := map[string]string{
+		"SKILLHUB://hub.corp.internal/team/foo":               "skillhub://hub.corp.internal/team/foo",
+		"skillhub://hub.corp.internal:8443/team/foo@1.2.3":    "skillhub://hub.corp.internal:8443/team/foo@1.2.3",
+		"skillhub+http://skillhub.lan:8080/ns/bar/":           "skillhub+http://skillhub.lan:8080/ns/bar",
+		"skillhub+https://hub.example.com/my_ns/my-skill@v2":  "skillhub+https://hub.example.com/my_ns/my-skill@v2",
+		"https://corp.example.com/hub/api/cli/v1/skills/ns/s/resolve": "https://corp.example.com/hub/api/cli/v1/skills/ns/s/resolve",
+	}
+	for raw, want := range validSources {
+		got, err := ValidateSkillUpstream(raw)
+		if err != nil {
+			t.Errorf("ValidateSkillUpstream(%q) unexpected err: %v", raw, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ValidateSkillUpstream(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	invalidSources := []string{
+		"skillhub://user:pass@hub.lan/ns/slug",
+		"skillhub://hub.lan/only-one-seg",
+		"skillhub://hub.lan/ns/slug/extra",
+		"skillhub://hub.lan/ns/slug?version=1.0",
+		"skillhub://hub.lan/ns/slug#frag",
+		"skillhub://hub.lan/ns/slug@v1@v2",
+		"skillhub://hub.lan/ns/slug@",
+		"skillhub://hub.lan/../slug",
+		"skillhub:///ns/slug",
+		"ftp://hub.lan/ns/slug",
+	}
+	for _, raw := range invalidSources {
+		if _, err := ValidateSkillUpstream(raw); err == nil {
+			t.Errorf("ValidateSkillUpstream(%q) should fail", raw)
+		}
+	}
+
+	validAuths := []string{
+		"",
+		"{{env:work:SKILLHUB_TOKEN}}",
+		"{{env:SKILLHUB_TOKEN}}",
+		"{{text:work:skillhub-token}}",
+		"{{text:skillhub-token}}",
+		"env:SKILLHUB_TOKEN",
+		"env:_PRIVATE_KEY_1",
+	}
+	for _, raw := range validAuths {
+		got, err := ValidateSkillUpstreamAuth(raw)
+		if err != nil {
+			t.Errorf("ValidateSkillUpstreamAuth(%q) unexpected err: %v", raw, err)
+		}
+		if got != raw {
+			t.Errorf("ValidateSkillUpstreamAuth(%q) = %q", raw, got)
+		}
+	}
+
+	invalidAuths := []string{
+		"sk_live_plaintext_secret",
+		"Bearer sk_live_123",
+		"prefix-{{env:work:TOKEN}}",
+		"{{env:work:TOKEN}} suffix",
+		"{{env:bad/group:KEY}}",
+		"{{secret:work:KEY}}",
+		"env:123INVALID",
+		"env:HAS-DASH",
+		"$SKILLHUB_TOKEN",
+		"{{env:work:KEY\n}}",
+	}
+	for _, raw := range invalidAuths {
+		if _, err := ValidateSkillUpstreamAuth(raw); err == nil {
+			t.Errorf("ValidateSkillUpstreamAuth(%q) should reject plaintext/invalid ref", raw)
+		}
+	}
+
+	if got, err := ValidateSkillUpstreamAuthHeader("Authorization"); err != nil || got != "" {
+		t.Fatalf("Authorization should normalize to empty, got %q err=%v", got, err)
+	}
+	if got, err := ValidateSkillUpstreamAuthHeader("X-API-Key"); err != nil || got != "X-API-Key" {
+		t.Fatalf("X-API-Key got %q err=%v", got, err)
+	}
+	for _, badHdr := range []string{"Bad Header", "X-Key\r\nEvil: 1", "X:Key"} {
+		if _, err := ValidateSkillUpstreamAuthHeader(badHdr); err == nil {
+			t.Errorf("ValidateSkillUpstreamAuthHeader(%q) should fail", badHdr)
+		}
+	}
+
+	// auth_header without auth must fail-closed
+	if _, err := NormalizeSkillUpstream(SkillUpstream{
+		Name:       "hub",
+		Source:     "skillhub://hub.lan/team/foo",
+		AuthHeader: "X-API-Key",
+	}); err == nil {
+		t.Fatal("NormalizeSkillUpstream should reject auth_header without auth")
+	}
+
+	// 索引完整 round-trip（含 auth / auth_header / last_synced_fingerprint）
+	mgr, _ := setupTestManager(t)
+	now := time.Now()
+	idx := NewSkillIndex()
+	idx.Skills["priv"] = SkillEntry{
+		ID: "priv",
+		Upstreams: []SkillUpstream{{
+			Name:                  "hub",
+			Source:                "skillhub://hub.corp.internal/team/priv",
+			Mount:                 ".",
+			Auth:                  "{{env:work:SKILLHUB_TOKEN}}",
+			AuthHeader:            "X-API-Key",
+			LastSyncedSHA256:      strings.Repeat("b", 64),
+			LastSyncedVersion:     "1.4.2",
+			LastSyncedFingerprint: "sha256:" + strings.Repeat("c", 64),
+		}},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := mgr.SaveSkillIndex(idx); err != nil {
+		t.Fatalf("SaveSkillIndex: %v", err)
+	}
+	loaded, err := mgr.LoadSkillIndex()
+	if err != nil {
+		t.Fatalf("LoadSkillIndex: %v", err)
+	}
+	got := loaded.Skills["priv"].Upstreams[0]
+	if got.Auth != "{{env:work:SKILLHUB_TOKEN}}" || got.AuthHeader != "X-API-Key" || got.LastSyncedFingerprint != "sha256:"+strings.Repeat("c", 64) {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+}

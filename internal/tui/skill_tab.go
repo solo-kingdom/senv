@@ -1213,7 +1213,7 @@ func (t *skillTab) enterUpstreamAddForm(id string) (Tab, tea.Cmd) {
 				_, err := storage.ValidateSkillUpstreamName(v)
 				return err
 			}},
-		formField{key: "source", label: "source", kind: formText, placeholder: "~/path/to/skill or https://.../skill.md",
+		formField{key: "source", label: "source", kind: formText, placeholder: "~/path, https://.../skill.md, or skillhub://host/ns/slug",
 			validate: func(v string) error {
 				s, err := skill.ValidateUpstreamAccess(v)
 				if err != nil {
@@ -1232,14 +1232,26 @@ func (t *skillTab) enterUpstreamAddForm(id string) (Tab, tea.Cmd) {
 				_, err := storage.ValidateSkillUpstreamMount(v)
 				return err
 			}},
+		formField{key: "auth", label: "auth", kind: formText, optional: true, placeholder: "{{env:group:key}}, {{text:group:key}}, or env:VAR",
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamAuth(v)
+				return err
+			}},
+		formField{key: "auth_header", label: "auth header", kind: formText, optional: true, placeholder: "default: Authorization (Bearer); e.g. X-API-Key",
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamAuthHeader(v)
+				return err
+			}},
 	)
 	t.form.SetSize(t.width, t.height)
 	mgrs := t.mgr
 	t.formSubmit = func(values map[string]string) tea.Cmd {
 		spec := storage.SkillUpstream{
-			Name:   strings.TrimSpace(values["name"]),
-			Source: strings.TrimSpace(values["source"]),
-			Mount:  strings.TrimSpace(values["mount"]),
+			Name:       strings.TrimSpace(values["name"]),
+			Source:     strings.TrimSpace(values["source"]),
+			Mount:      strings.TrimSpace(values["mount"]),
+			Auth:       strings.TrimSpace(values["auth"]),
+			AuthHeader: strings.TrimSpace(values["auth_header"]),
 		}
 		return func() tea.Msg {
 			entry, err := mgrs.Skill.AddUpstream(id, spec)
@@ -1273,6 +1285,16 @@ func (t *skillTab) enterUpstreamEditForm(id string, u storage.SkillUpstream) (Ta
 				_, err := storage.ValidateSkillUpstreamMount(v)
 				return err
 			}},
+		formField{key: "auth", label: "auth", kind: formText, optional: true, value: u.Auth, placeholder: "{{env:group:key}}, {{text:group:key}}, or env:VAR (blank to clear)",
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamAuth(v)
+				return err
+			}},
+		formField{key: "auth_header", label: "auth header", kind: formText, optional: true, value: u.AuthHeader, placeholder: "default: Authorization (Bearer); e.g. X-API-Key",
+			validate: func(v string) error {
+				_, err := storage.ValidateSkillUpstreamAuthHeader(v)
+				return err
+			}},
 	)
 	t.form.SetSize(t.width, t.height)
 	mgrs := t.mgr
@@ -1280,8 +1302,18 @@ func (t *skillTab) enterUpstreamEditForm(id string, u storage.SkillUpstream) (Ta
 	t.formSubmit = func(values map[string]string) tea.Cmd {
 		src := strings.TrimSpace(values["source"])
 		mnt := strings.TrimSpace(values["mount"])
+		auth := strings.TrimSpace(values["auth"])
+		authHdr := strings.TrimSpace(values["auth_header"])
+		if auth == "" {
+			authHdr = ""
+		}
 		return func() tea.Msg {
-			entry, err := mgrs.Skill.EditUpstream(id, upName, &src, &mnt)
+			entry, err := mgrs.Skill.EditUpstreamWithOptions(id, upName, skill.EditUpstreamOptions{
+				Source:     &src,
+				Mount:      &mnt,
+				Auth:       &auth,
+				AuthHeader: &authHdr,
+			})
 			if err != nil {
 				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "upstream edit failed")
 				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
@@ -1527,6 +1559,13 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 		}
 		for _, u := range ups {
 			uLine := fmt.Sprintf("  - %s [%s] <- %s", u.Name, u.Mount, u.Source)
+			if u.Auth != "" {
+				if u.AuthHeader != "" {
+					uLine += fmt.Sprintf(" [auth: %s=%s]", u.AuthHeader, u.Auth)
+				} else {
+					uLine += fmt.Sprintf(" [auth: %s]", u.Auth)
+				}
+			}
 			if u.LastSyncedVersion != "" {
 				uLine += " (synced: " + u.LastSyncedVersion + ")"
 			}
@@ -2468,6 +2507,9 @@ func (t *skillTab) renderUpstreams() string {
 	} else {
 		for i, u := range t.upstreamsList {
 			line := fmt.Sprintf("%s [%s] <- %s", u.Name, u.Mount, u.Source)
+			if u.Auth != "" {
+				line += " [auth]"
+			}
 			if u.LastSyncedVersion != "" {
 				line += " (" + u.LastSyncedVersion + ")"
 			}

@@ -44,6 +44,12 @@ const (
 	MaxSkillUpstreams = 32
 	// MaxSkillUpstreamMountLen 是上游挂载子路径的最大字节数。
 	MaxSkillUpstreamMountLen = 240
+	// MaxSkillUpstreamAuthLen 是上游认证引用表达式的最大字节数。
+	MaxSkillUpstreamAuthLen = 256
+	// MaxSkillUpstreamAuthHeaderLen 是上游自定义认证请求头名称的最大字节数。
+	MaxSkillUpstreamAuthHeaderLen = 64
+	// MaxSkillUpstreamFingerprintLen 是上游内容指纹（如 SkillHub fingerprint）的最大字节数。
+	MaxSkillUpstreamFingerprintLen = 256
 	// SkillUpstreamRootMount 表示整包根模式挂载（与多上游互斥，可配合 extra_info 使用）。
 	SkillUpstreamRootMount = "."
 	// SkillUpstreamDefaultMountPrefix 是 reference skill 上游的默认挂载前缀。
@@ -58,7 +64,13 @@ const (
 	SkillTargetClaude = "claude"
 )
 
-var validSkillVersionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var (
+	validSkillVersionRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	validSkillHubSegmentRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validUpstreamEnvAuthRE      = regexp.MustCompile(`^env:[A-Za-z_][A-Za-z0-9_]*$`)
+	validUpstreamVaultAuthRE    = regexp.MustCompile(`^\{\{(env|text):([^:{}]+)(?::([^:{}]+))?\}\}$`)
+	validUpstreamAuthHeaderRE   = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+\\-.^_`|~]+$")
+)
 
 // SkillGroup 是 skill 分组的元数据与组级默认安装策略。
 // 条目未显式设置的字段会继承所属分组的策略。
@@ -84,12 +96,16 @@ type SkillVersion struct {
 // SkillUpstream 描述 skill 绑定的一个上游源。
 //   - Mount == "."：单根模式（整包替换归档，可配合 ExtraInfo 轻量补充，与多上游及子目录挂载互斥）；
 //   - Mount == "<rel/dir>"（默认 "references/<name>"）：reference skill 挂载模式（pull 仅替换该子树，保留父根内容）。
+//   - Auth 仅存凭据引用（{{env:group:key}} / {{text:group:key}} / env:VAR_NAME），严禁存明文令牌。
 type SkillUpstream struct {
-	Name              string `json:"name"`
-	Source            string `json:"source"`
-	Mount             string `json:"mount"`
-	LastSyncedSHA256  string `json:"last_synced_sha256,omitempty"`
-	LastSyncedVersion string `json:"last_synced_version,omitempty"`
+	Name                  string `json:"name"`
+	Source                string `json:"source"`
+	Mount                 string `json:"mount"`
+	Auth                  string `json:"auth,omitempty"`
+	AuthHeader            string `json:"auth_header,omitempty"`
+	LastSyncedSHA256      string `json:"last_synced_sha256,omitempty"`
+	LastSyncedVersion     string `json:"last_synced_version,omitempty"`
+	LastSyncedFingerprint string `json:"last_synced_fingerprint,omitempty"`
 }
 
 // IsRoot 报告该上游是否为单根整包模式。
@@ -547,6 +563,8 @@ func ValidateSkillExtraInfo(raw string) (string, error) {
 // ValidateSkillUpstream 校验并归一 skill 上游源地址（空值表示未绑定）。
 // 仅做静态语法与安全校验（不依赖本机环境变量），保证跨机同步后索引始终可读：
 //   - HTTP(S) URL：须包含 host，拒绝 userinfo（防凭据落入可同步索引）；
+//   - SkillHub URI（skillhub:// / skillhub+https:// / skillhub+http://）：
+//     须为 <scheme>://<host[:port]>/<namespace>/<slug>[@<version>]，拒绝 userinfo/query/fragment；
 //   - 本地路径：须为 ~/... 或绝对路径（目录或单文件），拒绝 '..' 穿越段、裸 '~' 或 '/'。
 func ValidateSkillUpstream(raw string) (string, error) {
 	p := strings.Trim(raw, " \t")
@@ -573,17 +591,136 @@ func ValidateSkillUpstream(raw string) (string, error) {
 		u.Scheme = strings.ToLower(u.Scheme)
 		return u.String(), nil
 	}
+	if strings.HasPrefix(lower, "skillhub://") || strings.HasPrefix(lower, "skillhub+https://") || strings.HasPrefix(lower, "skillhub+http://") {
+		return validateSkillHubUpstreamURI(raw, p)
+	}
 	if strings.Contains(p, "://") {
-		return "", fmt.Errorf("invalid skill upstream %q: only http(s) URLs or local paths (~/... or /...) are supported", raw)
+		return "", fmt.Errorf("invalid skill upstream %q: only http(s), skillhub(+http/+https), or local paths (~/... or /...) are supported", raw)
 	}
 	norm, err := ValidateSkillInstallPath(p)
 	if err != nil {
-		return "", fmt.Errorf("invalid skill upstream %q: must be an http(s) URL, absolute path, or start with ~/", raw)
+		return "", fmt.Errorf("invalid skill upstream %q: must be an http(s)/skillhub URL, absolute path, or start with ~/", raw)
 	}
 	if norm == "~" || norm == "/" {
 		return "", fmt.Errorf("invalid skill upstream %q: cannot point to root or home directory", raw)
 	}
 	return norm, nil
+}
+
+func validateSkillHubUpstreamURI(raw, trimmed string) (string, error) {
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid skillhub upstream %q: must be skillhub[+http|+https]://host/<namespace>/<slug>[@version]", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid skillhub upstream %q: embedded credentials (userinfo) are not allowed", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid skillhub upstream %q: query and fragment are not allowed (use @version suffix)", raw)
+	}
+	cleanPath := strings.Trim(u.Path, "/")
+	parts := strings.Split(cleanPath, "/")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("invalid skillhub upstream %q: path must be /<namespace>/<slug>[@version]", raw)
+	}
+	ns := parts[0]
+	slugPart := parts[1]
+	if !validSkillHubSegmentRE.MatchString(ns) || ns == "." || ns == ".." {
+		return "", fmt.Errorf("invalid skillhub upstream %q: invalid namespace %q", raw, ns)
+	}
+	slug, ver, hasAt := strings.Cut(slugPart, "@")
+	if !validSkillHubSegmentRE.MatchString(slug) || slug == "." || slug == ".." {
+		return "", fmt.Errorf("invalid skillhub upstream %q: invalid slug %q", raw, slug)
+	}
+	if hasAt {
+		if strings.Contains(ver, "@") {
+			return "", fmt.Errorf("invalid skillhub upstream %q: multiple '@' in version specifier", raw)
+		}
+		normVer, verr := ValidateSkillVersion(ver)
+		if verr != nil || normVer != ver {
+			return "", fmt.Errorf("invalid skillhub upstream %q: invalid version %q", raw, ver)
+		}
+		slugPart = slug + "@" + normVer
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Path = "/" + ns + "/" + slugPart
+	u.RawPath = ""
+	return u.String(), nil
+}
+
+// ValidateSkillUpstreamAuth 校验并归一上游认证凭据引用。
+// 为防止明文密钥进入 skill_index.json，只接受以下引用格式：
+//   - senv vault 引用：{{env:<group>:<key>}}、{{env:<key>}}、{{text:<group>:<key>}}、{{text:<key>}}
+//   - 进程环境变量引用：env:<VAR_NAME>
+func ValidateSkillUpstreamAuth(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > MaxSkillUpstreamAuthLen {
+		return "", fmt.Errorf("skill upstream auth is %d bytes, exceeds the %d byte limit", len(v), MaxSkillUpstreamAuthLen)
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid skill upstream auth: contains control characters")
+		}
+	}
+	if validUpstreamEnvAuthRE.MatchString(v) {
+		return v, nil
+	}
+	if m := validUpstreamVaultAuthRE.FindStringSubmatch(v); m != nil {
+		// m[1]=env|text, m[2]=group-or-key, m[3]=optional key
+		if m[3] == "" {
+			if err := ValidateName(m[2]); err != nil {
+				return "", fmt.Errorf("invalid skill upstream auth reference %q: %w", v, err)
+			}
+		} else {
+			if err := ValidateName(m[2]); err != nil {
+				return "", fmt.Errorf("invalid skill upstream auth group in %q: %w", v, err)
+			}
+			if err := ValidateName(m[3]); err != nil {
+				return "", fmt.Errorf("invalid skill upstream auth key in %q: %w", v, err)
+			}
+		}
+		return v, nil
+	}
+	return "", fmt.Errorf("invalid skill upstream auth: plaintext secrets are not allowed; use a vault reference ({{env:group:key}} / {{text:group:key}}) or env:VAR_NAME")
+}
+
+// ValidateSkillUpstreamAuthHeader 校验并归一自定义 HTTP 认证头名称。
+// 空值或 "Authorization"（大小写不敏感）归一为空，表示默认发送 Authorization: Bearer <token>。
+func ValidateSkillUpstreamAuthHeader(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > MaxSkillUpstreamAuthHeaderLen {
+		return "", fmt.Errorf("skill upstream auth_header is %d bytes, exceeds the %d byte limit", len(v), MaxSkillUpstreamAuthHeaderLen)
+	}
+	if !validUpstreamAuthHeaderRE.MatchString(v) {
+		return "", fmt.Errorf("invalid skill upstream auth_header %q: must be a valid HTTP header name", raw)
+	}
+	if strings.EqualFold(v, "authorization") {
+		return "", nil
+	}
+	return v, nil
+}
+
+// ValidateSkillUpstreamFingerprint 校验并归一上游内容指纹（单行非空白，≤256 字节）。
+func ValidateSkillUpstreamFingerprint(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > MaxSkillUpstreamFingerprintLen {
+		return "", fmt.Errorf("skill upstream last_synced_fingerprint is %d bytes, exceeds the %d byte limit", len(v), MaxSkillUpstreamFingerprintLen)
+	}
+	for _, r := range v {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid skill upstream last_synced_fingerprint: contains whitespace or control characters")
+		}
+	}
+	return v, nil
 }
 
 // ValidateSkillUpstreamName 校验并归一上游名称（同 skill id 字符规则，禁止空白/路径分隔符/'@'）。
@@ -663,6 +800,17 @@ func NormalizeSkillUpstream(u SkillUpstream) (SkillUpstream, error) {
 	if err != nil {
 		return SkillUpstream{}, fmt.Errorf("skill upstream %q: %w", name, err)
 	}
+	auth, err := ValidateSkillUpstreamAuth(u.Auth)
+	if err != nil {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: %w", name, err)
+	}
+	authHeader, err := ValidateSkillUpstreamAuthHeader(u.AuthHeader)
+	if err != nil {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: %w", name, err)
+	}
+	if authHeader != "" && auth == "" {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: auth_header requires auth to be set", name)
+	}
 	sha := strings.TrimSpace(u.LastSyncedSHA256)
 	if sha != "" && !isLowerHex64(sha) {
 		return SkillUpstream{}, fmt.Errorf("skill upstream %q: invalid last_synced_sha256 %q", name, u.LastSyncedSHA256)
@@ -675,12 +823,19 @@ func NormalizeSkillUpstream(u SkillUpstream) (SkillUpstream, error) {
 		}
 		ver = normVer
 	}
+	fp, err := ValidateSkillUpstreamFingerprint(u.LastSyncedFingerprint)
+	if err != nil {
+		return SkillUpstream{}, fmt.Errorf("skill upstream %q: %w", name, err)
+	}
 	return SkillUpstream{
-		Name:              name,
-		Source:            src,
-		Mount:             mount,
-		LastSyncedSHA256:  sha,
-		LastSyncedVersion: ver,
+		Name:                  name,
+		Source:                src,
+		Mount:                 mount,
+		Auth:                  auth,
+		AuthHeader:            authHeader,
+		LastSyncedSHA256:      sha,
+		LastSyncedVersion:     ver,
+		LastSyncedFingerprint: fp,
 	}, nil
 }
 

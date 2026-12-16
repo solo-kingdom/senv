@@ -549,6 +549,70 @@ func TestSkillTabMultiUpstreamsModalAndForceConflict(t *testing.T) {
 	}
 }
 
+func TestSkillTabUpstreamModalSkillHubAuthFields(t *testing.T) {
+	tab, _ := newSkillTestTab(t)
+	pubDir := writeSkillDir(t, "corp-hub")
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "corp-hub", SourceDir: pubDir}); err != nil {
+		t.Fatal(err)
+	}
+	tab = loadSkillTab(t, tab)
+
+	// 打开 m 弹层 -> a 新增私有 SkillHub 上游并填写 auth 与 auth_header
+	tab = skillKey(t, tab, "m")
+	tab = skillKey(t, tab, "a")
+	if tab.form == nil {
+		t.Fatal("expected add upstream form")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"name":        "hub",
+			"source":      "skillhub://hub.corp.internal/team/corp-hub",
+			"mount":       "references/hub",
+			"auth":        "{{env:work:SKILLHUB_TOKEN}}",
+			"auth_header": "X-API-Key",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	entry, err := tab.mgr.Skill.Get("corp-hub")
+	if err != nil || len(entry.Upstreams) != 1 {
+		t.Fatalf("expected 1 upstream, got %+v err=%v", entry, err)
+	}
+	u := entry.Upstreams[0]
+	if u.Auth != "{{env:work:SKILLHUB_TOKEN}}" || u.AuthHeader != "X-API-Key" {
+		t.Fatalf("unexpected upstream auth: %+v", u)
+	}
+
+	// m 弹层中应显示 [auth] 标记，按 e 编辑可清空 auth
+	tab = skillKey(t, tab, "m")
+	if !strings.Contains(tab.View(), "[auth]") {
+		t.Fatalf("expected [auth] badge in upstreams modal:\n%s", tab.View())
+	}
+	tab = skillKey(t, tab, "e")
+	if tab.form == nil {
+		t.Fatal("expected edit upstream form")
+	}
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(formSubmitMsg{values: map[string]string{
+			"source":      "skillhub://hub.corp.internal/team/corp-hub@1.2.0",
+			"mount":       "references/hub",
+			"auth":        "",
+			"auth_header": "X-API-Key",
+		}})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	entry2, err := tab.mgr.Skill.Get("corp-hub")
+	if err != nil || len(entry2.Upstreams) != 1 {
+		t.Fatalf("expected 1 upstream after edit, got %+v err=%v", entry2, err)
+	}
+	if entry2.Upstreams[0].Auth != "" || entry2.Upstreams[0].AuthHeader != "" || !strings.HasSuffix(entry2.Upstreams[0].Source, "@1.2.0") {
+		t.Fatalf("unexpected upstream after edit: %+v", entry2.Upstreams[0])
+	}
+}
+
 func TestSkillTabCustomGroupsMembersAndBatchApply(t *testing.T) {
 	tab, home := newSkillTestTab(t)
 	if _, err := tab.mgr.Skill.Add(skill.AddOptions{ID: "alpha", SourceDir: writeSkillDir(t, "alpha"), Group: "core", Description: "alpha skill"}); err != nil {

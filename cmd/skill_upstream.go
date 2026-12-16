@@ -15,12 +15,16 @@ var (
 	// skillUpstreamFetchOpts 允许测试注入自定义 HTTPClient / HomeDir；生产环境保持零值。
 	skillUpstreamFetchOpts skill.FetchOptions
 
-	skillUpListJSON   bool
-	skillUpAddMount   string
-	skillUpAddPull    bool
-	skillUpAddForce   bool
-	skillUpEditSource string
-	skillUpEditMount  string
+	skillUpListJSON       bool
+	skillUpAddMount       string
+	skillUpAddAuth        string
+	skillUpAddAuthHeader  string
+	skillUpAddPull        bool
+	skillUpAddForce       bool
+	skillUpEditSource     string
+	skillUpEditMount      string
+	skillUpEditAuth       string
+	skillUpEditAuthHeader string
 
 	skillCheckUpGroup    []string
 	skillCheckUpAll      bool
@@ -61,6 +65,15 @@ var skillUpstreamAddCmd = &cobra.Command{
 	Use:   "add <id> <name> <source>",
 	Short: "Bind a new upstream source to a skill",
 	Long: `Bind a new (name, source, mount) upstream to an existing skill.
+
+Supported sources:
+  - Local directory or single Markdown file (~/... or /...)
+  - HTTP(S) URL (Markdown/text, zip archive, or SkillHub resolve endpoint)
+  - SkillHub URI: skillhub[+http|+https]://<host>/<namespace>/<slug>[@version]
+
+For private SkillHub or authenticated HTTP upstreams, pass --auth with a secret
+reference ({{env:group:key}}, {{text:group:key}}, or env:VAR_NAME; plaintext tokens
+are rejected). Authorization headers are never forwarded across origins (e.g. S3).
 
 Mount defaults to references/<name> (reference skill mode). Pass --mount . for a
 single root-replacing mirror (cannot be combined with other upstreams). Pass --pull
@@ -125,11 +138,15 @@ func init() {
 	addRefreshFlag(skillUpstreamListCmd)
 
 	skillUpstreamAddCmd.Flags().StringVar(&skillUpAddMount, "mount", "", "mount path inside skill archive (default: references/<name>; '.' for root mirror)")
+	skillUpstreamAddCmd.Flags().StringVar(&skillUpAddAuth, "auth", "", "secret reference for private upstream ({{env:group:key}}, {{text:group:key}}, or env:VAR_NAME)")
+	skillUpstreamAddCmd.Flags().StringVar(&skillUpAddAuthHeader, "auth-header", "", "custom HTTP auth header name (default: Authorization with Bearer prefix)")
 	skillUpstreamAddCmd.Flags().BoolVar(&skillUpAddPull, "pull", false, "immediately pull and merge this upstream after binding")
 	skillUpstreamAddCmd.Flags().BoolVar(&skillUpAddForce, "force", false, "with --pull, overwrite local modifications in the mount subtree")
 
-	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditSource, "source", "", "new upstream source (~/... or /... path, or http(s):// URL)")
+	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditSource, "source", "", "new upstream source (~/... or /... path, http(s):// URL, or skillhub[+http|+https]:// URI)")
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditMount, "mount", "", "new mount path (relative directory or '.')")
+	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditAuth, "auth", "", "new secret reference ({{env:group:key}}, {{text:group:key}}, env:VAR_NAME, or clear)")
+	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditAuthHeader, "auth-header", "", "new HTTP auth header name (or clear to restore Authorization Bearer)")
 
 	skillCheckUpstreamCmd.Flags().StringArrayVar(&skillCheckUpGroup, "group", nil, "check skills in these group(s) (repeatable / comma-separated)")
 	skillCheckUpstreamCmd.Flags().BoolVar(&skillCheckUpAll, "all", false, "check all skills with an upstream configured (default when no selector is given)")
@@ -188,12 +205,25 @@ func runSkillUpstreamList(cmd *cobra.Command, args []string) error {
 	fmt.Fprintf(out, "Upstreams for %s (%d):\n", id, len(ups))
 	for _, u := range ups {
 		line := fmt.Sprintf("  - %s [%s] <- %s", u.Name, u.Mount, u.Source)
+		if tag := formatUpstreamAuthTag(u); tag != "" {
+			line += " " + tag
+		}
 		if u.LastSyncedVersion != "" {
 			line += " (synced: " + u.LastSyncedVersion + ")"
 		}
 		fmt.Fprintln(out, line)
 	}
 	return nil
+}
+
+func formatUpstreamAuthTag(u storage.SkillUpstream) string {
+	if u.Auth == "" {
+		return ""
+	}
+	if u.AuthHeader != "" {
+		return fmt.Sprintf("[auth: %s=%s]", u.AuthHeader, u.Auth)
+	}
+	return fmt.Sprintf("[auth: %s]", u.Auth)
 }
 
 func runSkillUpstreamAdd(cmd *cobra.Command, args []string) error {
@@ -203,9 +233,11 @@ func runSkillUpstreamAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	entry, err := mgr.AddUpstream(id, storage.SkillUpstream{
-		Name:   name,
-		Source: source,
-		Mount:  skillUpAddMount,
+		Name:       name,
+		Source:     source,
+		Mount:      skillUpAddMount,
+		Auth:       skillUpAddAuth,
+		AuthHeader: skillUpAddAuthHeader,
 	})
 	if err != nil {
 		auditOp(session.AuditOpSkill, "skill:"+id, false, "upstream add 失败")
@@ -240,36 +272,66 @@ func runSkillUpstreamAdd(cmd *cobra.Command, args []string) error {
 
 func runSkillUpstreamEdit(cmd *cobra.Command, args []string) error {
 	id, name := args[0], args[1]
-	var srcPtr, mountPtr *string
+	var opts skill.EditUpstreamOptions
 	if cmd != nil && cmd.Flags().Changed("source") {
 		s := skillUpEditSource
-		srcPtr = &s
+		opts.Source = &s
 	} else if skillUpEditSource != "" {
 		s := skillUpEditSource
-		srcPtr = &s
+		opts.Source = &s
 	}
 	if cmd != nil && cmd.Flags().Changed("mount") {
 		m := skillUpEditMount
-		mountPtr = &m
+		opts.Mount = &m
 	} else if skillUpEditMount != "" {
 		m := skillUpEditMount
-		mountPtr = &m
+		opts.Mount = &m
 	}
-	if srcPtr == nil && mountPtr == nil {
-		return fmt.Errorf("specify --source and/or --mount to update upstream %q", name)
+	if cmd != nil && cmd.Flags().Changed("auth") {
+		a := skillUpEditAuth
+		if isInheritToken(a) {
+			a = ""
+		}
+		opts.Auth = &a
+	} else if skillUpEditAuth != "" {
+		a := skillUpEditAuth
+		if isInheritToken(a) {
+			a = ""
+		}
+		opts.Auth = &a
+	}
+	if cmd != nil && cmd.Flags().Changed("auth-header") {
+		h := skillUpEditAuthHeader
+		if isInheritToken(h) {
+			h = ""
+		}
+		opts.AuthHeader = &h
+	} else if skillUpEditAuthHeader != "" {
+		h := skillUpEditAuthHeader
+		if isInheritToken(h) {
+			h = ""
+		}
+		opts.AuthHeader = &h
+	}
+	if opts.Source == nil && opts.Mount == nil && opts.Auth == nil && opts.AuthHeader == nil {
+		return fmt.Errorf("specify --source, --mount, --auth, and/or --auth-header to update upstream %q", name)
 	}
 	mgr, err := getSkillManager()
 	if err != nil {
 		return err
 	}
-	entry, err := mgr.EditUpstream(id, name, srcPtr, mountPtr)
+	entry, err := mgr.EditUpstreamWithOptions(id, name, opts)
 	if err != nil {
 		auditOp(session.AuditOpSkill, "skill:"+id, false, "upstream edit 失败")
 		return err
 	}
 	u, _ := entry.FindUpstream(name)
 	auditOp(session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "upstream edit "+u.Name)
-	fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated upstream %s [%s] <- %s on %s\n", u.Name, u.Mount, u.Source, entry.ID)
+	authSuffix := ""
+	if tag := formatUpstreamAuthTag(u); tag != "" {
+		authSuffix = " " + tag
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "✓ Updated upstream %s [%s] <- %s%s on %s\n", u.Name, u.Mount, u.Source, authSuffix, entry.ID)
 	return nil
 }
 

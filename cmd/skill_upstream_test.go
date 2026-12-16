@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -485,5 +487,166 @@ func TestSkillMultiUpstreamEndToEndApplyAndRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(pubRoot, "references", "solo-blog", "SKILL.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected rolled-back publish@v1 to not have references/solo-blog/SKILL.md, err=%v", err)
+	}
+}
+
+func makeCLITestZip(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestSkillUpstreamPrivateSkillHubCLIFlow(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	// 在 vault default env 组写入私有 SkillHub token
+	const rawSecret = "cli_private_hub_secret_001"
+	envMgr, err := getEnvManager()
+	if err != nil {
+		t.Fatalf("getEnvManager: %v", err)
+	}
+	if err := envMgr.Set("default", "SKILLHUB_TOKEN", rawSecret); err != nil {
+		t.Fatalf("envMgr.Set: %v", err)
+	}
+
+	curVer := "1.0.0"
+	curFP := "sha256:cli-v1"
+	curZip := makeCLITestZip(t, map[string]string{
+		"SKILL.md":            "---\nname: corp-skill\n---\n# Corp v1\n",
+		".skillhub/meta.json": `{"internal":true}`,
+	})
+
+	// 模拟跨源 S3：收到 Authorization 即 400
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			http.Error(w, "Only one auth mechanism allowed", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(curZip)
+	}))
+	defer s3Srv.Close()
+
+	// 模拟私有 SkillHub
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+rawSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/cli/v1/skills/corp/corp-skill/resolve":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":     curVer,
+				"fingerprint": curFP,
+				"downloadUrl": "/api/cli/v1/skills/corp/corp-skill/download",
+			})
+		case "/api/cli/v1/skills/corp/corp-skill/download":
+			http.Redirect(w, r, s3Srv.URL+"/corp-skill.zip", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubSrv.Close()
+
+	hubURL, _ := url.Parse(hubSrv.URL)
+	hubSrc := "skillhub+http://" + hubURL.Host + "/corp/corp-skill"
+
+	// 1. 拒绝裸明文 token
+	skillAddUpstream = hubSrc
+	skillAddUpstreamMount = storage.SkillUpstreamRootMount
+	skillAddUpstreamAuth = rawSecret
+	if err := skillAddCmd.RunE(&cobra.Command{}, []string{"corp-skill"}); err == nil {
+		t.Fatal("skill add --upstream-auth must reject plaintext secret")
+	}
+
+	// 2. 用 vault 引用 {{env:default:SKILLHUB_TOKEN}} 一步拉取入库
+	skillAddUpstreamAuth = "{{env:default:SKILLHUB_TOKEN}}"
+	addOut := captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"corp-skill"}); err != nil {
+			t.Fatalf("add corp-skill from private skillhub: %v", err)
+		}
+	})
+	if !strings.Contains(addOut, "Added skill corp-skill@1.0.0") {
+		t.Fatalf("unexpected add output: %s", addOut)
+	}
+
+	// 3. upstream list 与 show 展示引用表达式，绝不泄露明文
+	var listBuf bytes.Buffer
+	lsCmd := &cobra.Command{}
+	lsCmd.SetOut(&listBuf)
+	if err := runSkillUpstreamList(lsCmd, []string{"corp-skill"}); err != nil {
+		t.Fatalf("upstream list: %v", err)
+	}
+	if !strings.Contains(listBuf.String(), "[auth: {{env:default:SKILLHUB_TOKEN}}]") || strings.Contains(listBuf.String(), rawSecret) {
+		t.Fatalf("unexpected upstream list output:\n%s", listBuf.String())
+	}
+
+	// 4. 远端更新 v1.1.0 -> check-upstream --exit-code 报非 0 -> pull --yes 升级
+	curVer = "1.1.0"
+	curFP = "sha256:cli-v2"
+	curZip = makeCLITestZip(t, map[string]string{
+		"SKILL.md": "---\nname: corp-skill\n---\n# Corp v2\n",
+	})
+
+	var chkBuf, chkErr bytes.Buffer
+	chkCmd := &cobra.Command{}
+	chkCmd.SetOut(&chkBuf)
+	chkCmd.SetErr(&chkErr)
+	skillCheckUpExitCode = true
+	if err := runSkillCheckUpstream(chkCmd, []string{"corp-skill"}); err == nil {
+		t.Fatal("expected non-zero error from check-upstream --exit-code when outdated")
+	}
+	if !strings.Contains(chkBuf.String(), "[outdated]") || !strings.Contains(chkBuf.String(), "1.0.0 -> 1.1.0") {
+		t.Fatalf("unexpected check-upstream output:\n%s", chkBuf.String())
+	}
+
+	var pullBuf, pullErr bytes.Buffer
+	pullCmd := &cobra.Command{}
+	pullCmd.SetOut(&pullBuf)
+	pullCmd.SetErr(&pullErr)
+	skillPullYes = true
+	if err := runSkillPull(pullCmd, []string{"corp-skill"}); err != nil {
+		t.Fatalf("pull corp-skill: %v", err)
+	}
+	if !strings.Contains(pullBuf.String(), "1.0.0 -> 1.1.0") {
+		t.Fatalf("unexpected pull output:\n%s", pullBuf.String())
+	}
+
+	// 5. upstream edit 修改 auth 为 env:VAR 和 auth-header，再 clear
+	var editBuf bytes.Buffer
+	editUpCmd := &cobra.Command{}
+	editUpCmd.SetOut(&editBuf)
+	skillUpEditAuth = "env:CUSTOM_HUB_TOKEN"
+	skillUpEditAuthHeader = "X-API-Key"
+	if err := runSkillUpstreamEdit(editUpCmd, []string{"corp-skill", "corp-skill"}); err != nil {
+		t.Fatalf("upstream edit auth: %v", err)
+	}
+	if !strings.Contains(editBuf.String(), "[auth: X-API-Key=env:CUSTOM_HUB_TOKEN]") {
+		t.Fatalf("unexpected edit output:\n%s", editBuf.String())
+	}
+	skillUpEditAuth = "clear"
+	skillUpEditAuthHeader = ""
+	if err := runSkillUpstreamEdit(editUpCmd, []string{"corp-skill", "corp-skill"}); err != nil {
+		t.Fatalf("upstream edit clear auth: %v", err)
+	}
+	mgr, _ := getSkillManager()
+	entry, _ := mgr.Get("corp-skill")
+	if entry.Upstreams[0].Auth != "" || entry.Upstreams[0].AuthHeader != "" {
+		t.Fatalf("expected auth & auth_header cleared, got %+v", entry.Upstreams[0])
 	}
 }
