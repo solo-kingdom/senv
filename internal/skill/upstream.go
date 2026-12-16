@@ -28,6 +28,9 @@ const (
 	defaultUpstreamHTTPTimeout = 15 * time.Second
 	// maxUpstreamRedirects 是跟随 HTTP 重定向的最大跳数。
 	maxUpstreamRedirects = 5
+	// maxUpstreamHTTPURLLen 限制运行时 HTTP(S) 目标 URL（SkillHub resolve/downloadUrl 与重定向目标）
+	// 的最大字节数（16 KiB），避免 S3/OSS/STS 预签名下载地址撞上索引源地址长度上限，同时防止异常超长 URL。
+	maxUpstreamHTTPURLLen = 16 * 1024
 )
 
 // ErrUpstreamMissing 表示本地上游路径在本机不存在（例如未克隆仓库的机器）。
@@ -241,6 +244,59 @@ func isInternalUpstreamHost(host string) bool {
 	return false
 }
 
+func validateUpstreamTransportPolicy(u *url.URL, display string) error {
+	switch strings.ToLower(u.Scheme) {
+	case "https", "skillhub", "skillhub+https":
+		return nil
+	case "http", "skillhub+http":
+		if isInternalUpstreamHost(u.Hostname()) {
+			return nil
+		}
+		if os.Getenv(allowInsecureUpstreamHTTPEnv) == "1" {
+			fmt.Fprintf(os.Stderr, "⚠ skill upstream: %s 使用明文 http (%s=1 豁免)\n", display, allowInsecureUpstreamHTTPEnv)
+			return nil
+		}
+		return fmt.Errorf("skill upstream %q uses plaintext http on a non-internal host; use https or set %s=1", display, allowInsecureUpstreamHTTPEnv)
+	default:
+		return fmt.Errorf("invalid skill upstream URL %q: unsupported scheme %q", display, u.Scheme)
+	}
+}
+
+// validateUpstreamHTTPTarget 校验运行时 HTTP(S) 请求目标（SkillHub resolve/downloadUrl 及 HTTP 重定向跳点）：
+//   - 与持久化到 skill_index.json 的 MaxSkillUpstreamLen 解耦，允许最长 maxUpstreamHTTPURLLen（16 KiB）
+//     以容纳 S3/OSS/STS 预签名下载地址；
+//   - 仅允许 http/https scheme，拒绝 userinfo、控制字符及未豁免的公网明文 http。
+func validateUpstreamHTTPTarget(raw string) (*url.URL, error) {
+	p := strings.Trim(raw, " \t")
+	if p == "" {
+		return nil, fmt.Errorf("upstream HTTP URL is empty")
+	}
+	if len(p) > maxUpstreamHTTPURLLen {
+		return nil, fmt.Errorf("upstream HTTP URL is %d bytes, exceeds the %d byte limit", len(p), maxUpstreamHTTPURLLen)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return nil, fmt.Errorf("invalid upstream HTTP URL: contains control characters")
+		}
+	}
+	u, err := url.Parse(p)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid upstream HTTP URL: must be http(s)://host/path")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("invalid upstream HTTP URL: unsupported scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("invalid upstream HTTP URL: embedded credentials (userinfo) are not allowed")
+	}
+	display := u.Scheme + "://" + u.Host + u.Path
+	if err := validateUpstreamTransportPolicy(u, display); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
 // ValidateUpstreamAccess 校验上游源的语法与传输安全策略：
 //   - https://、skillhub://、skillhub+https:// 始终放行；
 //   - http://、skillhub+http:// 仅放行内网/本机地址，公网明文须设 SENV_ALLOW_INSECURE_HTTP=1 豁免（并打 stderr 警告）；
@@ -258,21 +314,10 @@ func ValidateUpstreamAccess(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid skill upstream URL %q: %w", raw, err)
 	}
-	switch u.Scheme {
-	case "https", "skillhub", "skillhub+https":
-		return norm, nil
-	case "http", "skillhub+http":
-		if isInternalUpstreamHost(u.Hostname()) {
-			return norm, nil
-		}
-		if os.Getenv(allowInsecureUpstreamHTTPEnv) == "1" {
-			fmt.Fprintf(os.Stderr, "⚠ skill upstream: %s 使用明文 http (%s=1 豁免)\n", norm, allowInsecureUpstreamHTTPEnv)
-			return norm, nil
-		}
-		return "", fmt.Errorf("skill upstream %q uses plaintext http on a non-internal host; use https or set %s=1", norm, allowInsecureUpstreamHTTPEnv)
-	default:
-		return "", fmt.Errorf("invalid skill upstream URL %q: unsupported scheme %q", raw, u.Scheme)
+	if err := validateUpstreamTransportPolicy(u, norm); err != nil {
+		return "", err
 	}
+	return norm, nil
 }
 
 func expandUpstreamPath(homeDir, raw string) (string, error) {

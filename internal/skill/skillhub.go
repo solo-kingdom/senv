@@ -179,7 +179,7 @@ func hasAuthSchemePrefix(v string) bool {
 }
 
 // newUpstreamHTTPClient 克隆基础 client 并注入安全重定向校验：
-//   - 每跳都须通过 ValidateUpstreamAccess（禁 HTTPS 降级公网明文 HTTP、禁 userinfo）；
+//   - 每跳都须通过 validateUpstreamHTTPTarget（仅 http/https、禁 HTTPS 降级公网明文 HTTP、禁 userinfo、放行预签名长 URL）；
 //   - 若携带认证且目标跨源（如 302 到对象存储 S3/OSS），显式剥离 Authorization 与自定义认证头。
 func newUpstreamHTTPClient(baseClient *http.Client, authOrigin *url.URL, authHeader string) *http.Client {
 	if baseClient == nil {
@@ -191,7 +191,7 @@ func newUpstreamHTTPClient(baseClient *http.Client, authOrigin *url.URL, authHea
 		if len(via) >= maxUpstreamRedirects {
 			return fmt.Errorf("stopped after %d redirects", maxUpstreamRedirects)
 		}
-		if _, err := ValidateUpstreamAccess(req.URL.String()); err != nil {
+		if _, err := validateUpstreamHTTPTarget(req.URL.String()); err != nil {
 			return fmt.Errorf("redirect target rejected: %w", err)
 		}
 		if authHeader != "" && (authOrigin == nil || !sameOrigin(authOrigin, req.URL)) {
@@ -286,7 +286,7 @@ func resolveSkillHub(ctx context.Context, normSource string, spec storage.SkillU
 	if err != nil {
 		return nil, err
 	}
-	if _, err := ValidateUpstreamAccess(resolveURL.String()); err != nil {
+	if _, err := validateUpstreamHTTPTarget(resolveURL.String()); err != nil {
 		return nil, err
 	}
 
@@ -348,7 +348,7 @@ func resolveSkillHub(ctx context.Context, normSource string, spec storage.SkillU
 		fallback.Path = strings.TrimSuffix(strings.TrimRight(fallback.Path, "/"), "/resolve") + "/download"
 		downloadURL = &fallback
 	}
-	if _, err := ValidateUpstreamAccess(downloadURL.String()); err != nil {
+	if _, err := validateUpstreamHTTPTarget(downloadURL.String()); err != nil {
 		return nil, fmt.Errorf("SkillHub download URL rejected: %w", err)
 	}
 

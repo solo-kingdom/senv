@@ -614,6 +614,7 @@ func TestSkillUpstreamValidationAndIndexNormalization(t *testing.T) {
 		{"https://vanta.lan/skill.md", "https://vanta.lan/skill.md"},
 		{"HTTPS://Example.COM/skill.md?raw=1", "https://Example.COM/skill.md?raw=1"},
 		{"http://127.0.0.1:8080/skill.md", "http://127.0.0.1:8080/skill.md"},
+		{"https://s3.example.com/skill.zip?sig=" + strings.Repeat("a", 2000), "https://s3.example.com/skill.zip?sig=" + strings.Repeat("a", 2000)},
 	}
 	for _, tc := range validCases {
 		got, err := ValidateSkillUpstream(tc.in)
@@ -893,10 +894,10 @@ func TestSkillGroupMembersNormalizationAndQueries(t *testing.T) {
 
 func TestSkillUpstreamSkillHubAndAuthValidation(t *testing.T) {
 	validSources := map[string]string{
-		"SKILLHUB://hub.corp.internal/team/foo":               "skillhub://hub.corp.internal/team/foo",
-		"skillhub://hub.corp.internal:8443/team/foo@1.2.3":    "skillhub://hub.corp.internal:8443/team/foo@1.2.3",
-		"skillhub+http://skillhub.lan:8080/ns/bar/":           "skillhub+http://skillhub.lan:8080/ns/bar",
-		"skillhub+https://hub.example.com/my_ns/my-skill@v2":  "skillhub+https://hub.example.com/my_ns/my-skill@v2",
+		"SKILLHUB://hub.corp.internal/team/foo":                       "skillhub://hub.corp.internal/team/foo",
+		"skillhub://hub.corp.internal:8443/team/foo@1.2.3":            "skillhub://hub.corp.internal:8443/team/foo@1.2.3",
+		"skillhub+http://skillhub.lan:8080/ns/bar/":                   "skillhub+http://skillhub.lan:8080/ns/bar",
+		"skillhub+https://hub.example.com/my_ns/my-skill@v2":          "skillhub+https://hub.example.com/my_ns/my-skill@v2",
 		"https://corp.example.com/hub/api/cli/v1/skills/ns/s/resolve": "https://corp.example.com/hub/api/cli/v1/skills/ns/s/resolve",
 	}
 	for raw, want := range validSources {

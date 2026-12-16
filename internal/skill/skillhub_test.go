@@ -425,3 +425,157 @@ func TestPackZipBytesSecurityGuards(t *testing.T) {
 		t.Fatalf("https skillhub:// should be allowed: %v", err)
 	}
 }
+
+func TestSkillHubAndHTTPRedirectLongPresignedDownloadURL(t *testing.T) {
+	t.Setenv("TEST_LONG_PRESIGNED_TOKEN", "tok-long-presigned")
+	zipBytes := makeTestZip(t, []testZipEntry{
+		{name: "SKILL.md", body: "---\nname: long-url-skill\nversion: 1.0.0\n---\n\n# Long URL Skill\n"},
+	})
+
+	// 构造 ~2000 字节的跨源 S3 预签名查询参数（超过旧 1024 字节上限，复现真实 STS/S3 预签名地址）
+	longSecurityToken := strings.Repeat("AQoDYXdzEJr", 170) // 1870 bytes
+	presignedSuffix := "/bucket/long-url-skill.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Security-Token=" + longSecurityToken + "&X-Amz-Signature=sig-long-ok"
+
+	var s3Hits atomic.Int32
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s3Hits.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			http.Error(w, "auth leaked to S3", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("X-Amz-Signature") != "sig-long-ok" {
+			http.Error(w, "missing signature", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(zipBytes)
+	}))
+	defer s3Srv.Close()
+
+	longS3URL := s3Srv.URL + presignedSuffix
+	if len(longS3URL) < 1963 {
+		t.Fatalf("test presigned URL too short: %d bytes", len(longS3URL))
+	}
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-long-presigned" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/cli/v1/skills/acme/direct-s3/resolve":
+			// 路径 1：resolve JSON 直接返回超长 S3 预签名 downloadUrl
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":     "1.0.0",
+				"fingerprint": "sha256:long-direct",
+				"downloadUrl": longS3URL,
+			})
+		case "/api/cli/v1/skills/acme/redirect-s3/resolve":
+			// 路径 2：resolve 返回同源 /download，再 302 跳转至超长 S3 预签名 URL
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":     "1.0.0",
+				"fingerprint": "sha256:long-redirect",
+				"downloadUrl": "/api/cli/v1/skills/acme/redirect-s3/download",
+			})
+		case "/api/cli/v1/skills/acme/redirect-s3/download", "/http-redirect-s3":
+			http.Redirect(w, r, longS3URL, http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hubSrv.Close()
+
+	hubURL, _ := url.Parse(hubSrv.URL)
+
+	// 1. SkillHub resolve 直接返回 2000+ 字节 S3 预签名 downloadUrl
+	fetched1, err := FetchUpstreamSpec(context.Background(), "long-url-skill", storage.SkillUpstream{
+		Name:   "direct",
+		Source: "skillhub+http://" + hubURL.Host + "/acme/direct-s3",
+		Mount:  ".",
+		Auth:   "env:TEST_LONG_PRESIGNED_TOKEN",
+	}, FetchOptions{})
+	if err != nil {
+		t.Fatalf("SkillHub direct long S3 downloadUrl failed: %v", err)
+	}
+	if fetched1.Version != "1.0.0" || fetched1.Fingerprint != "sha256:long-direct" {
+		t.Fatalf("fetched1 = version=%q fp=%q", fetched1.Version, fetched1.Fingerprint)
+	}
+
+	// 2. SkillHub download 302 跳转到 2000+ 字节 S3 预签名 URL
+	fetched2, err := FetchUpstreamSpec(context.Background(), "long-url-skill", storage.SkillUpstream{
+		Name:   "redir",
+		Source: "skillhub+http://" + hubURL.Host + "/acme/redirect-s3",
+		Mount:  ".",
+		Auth:   "env:TEST_LONG_PRESIGNED_TOKEN",
+	}, FetchOptions{})
+	if err != nil {
+		t.Fatalf("SkillHub redirect long S3 URL failed: %v", err)
+	}
+	if fetched2.Version != "1.0.0" || fetched2.Fingerprint != "sha256:long-redirect" {
+		t.Fatalf("fetched2 = version=%q fp=%q", fetched2.Version, fetched2.Fingerprint)
+	}
+
+	// 3. 普通 HTTP 上游 302 跳转到 2000+ 字节 S3 预签名 URL
+	fetched3, err := FetchUpstreamSpec(context.Background(), "long-url-skill", storage.SkillUpstream{
+		Name:   "http-redir",
+		Source: hubSrv.URL + "/http-redirect-s3",
+		Mount:  ".",
+		Auth:   "env:TEST_LONG_PRESIGNED_TOKEN",
+	}, FetchOptions{})
+	if err != nil {
+		t.Fatalf("HTTP upstream redirect long S3 URL failed: %v", err)
+	}
+	if fetched3.Version != "1.0.0" {
+		t.Fatalf("fetched3 = version=%q", fetched3.Version)
+	}
+
+	if s3Hits.Load() != 3 {
+		t.Fatalf("expected 3 S3 downloads, got %d", s3Hits.Load())
+	}
+}
+
+func TestValidateUpstreamHTTPTargetSecurityGuards(t *testing.T) {
+	t.Setenv(allowInsecureUpstreamHTTPEnv, "")
+
+	// 允许长达 maxUpstreamHTTPURLLen（16 KiB）的 HTTPS 预签名 URL
+	prefix := "https://s3.ap-east-1.amazonaws.com/bucket/skill.zip?X-Amz-Security-Token="
+	atLimit := prefix + strings.Repeat("a", maxUpstreamHTTPURLLen-len(prefix))
+	if len(atLimit) != maxUpstreamHTTPURLLen {
+		t.Fatalf("len(atLimit) = %d, want %d", len(atLimit), maxUpstreamHTTPURLLen)
+	}
+	if _, err := validateUpstreamHTTPTarget(atLimit); err != nil {
+		t.Fatalf("URL at %d bytes should pass: %v", maxUpstreamHTTPURLLen, err)
+	}
+	if _, err := validateUpstreamHTTPTarget(atLimit + "x"); err == nil {
+		t.Fatalf("URL exceeding %d bytes should fail", maxUpstreamHTTPURLLen)
+	}
+
+	// 内网明文 HTTP 放行，公网明文 HTTP 默认拒绝
+	if _, err := validateUpstreamHTTPTarget("http://127.0.0.1:9000/bucket/a.zip?" + strings.Repeat("k=v&", 500)); err != nil {
+		t.Fatalf("internal long http URL should pass: %v", err)
+	}
+	if _, err := validateUpstreamHTTPTarget("http://s3.example.com/bucket/a.zip?X-Amz-Security-Token=secret_tok"); err == nil {
+		t.Fatal("public plaintext http URL should be rejected by default")
+	} else if strings.Contains(err.Error(), "secret_tok") {
+		t.Fatalf("error should not leak query token: %v", err)
+	}
+
+	// 拒绝非 http(s) scheme、userinfo、控制字符、空值
+	invalidTargets := []string{
+		"",
+		"skillhub://hub.example.com/ns/slug",
+		"file:///etc/passwd",
+		"ftp://example.com/a.zip",
+		"/etc/passwd",
+		"https://user:pass@s3.example.com/a.zip",
+		"https://s3.example.com/a.zip\r\nX-Inject: 1",
+		"https:///no-host",
+	}
+	for _, raw := range invalidTargets {
+		if _, err := validateUpstreamHTTPTarget(raw); err == nil {
+			t.Errorf("validateUpstreamHTTPTarget(%q) should fail", raw)
+		}
+	}
+}

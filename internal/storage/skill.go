@@ -38,8 +38,8 @@ const (
 	MaxSkillStorageKeyLen = 200
 	// MaxSkillVersionNoteBytes 是版本说明的最大字节数。
 	MaxSkillVersionNoteBytes = 1024
-	// MaxSkillUpstreamLen 是上游源地址的最大字节数。
-	MaxSkillUpstreamLen = 1024
+	// MaxSkillUpstreamLen 是持久化上游源地址的最大字节数（4 KiB）。
+	MaxSkillUpstreamLen = 4096
 	// MaxSkillUpstreams 是单个 skill 允许绑定的上游源数量上限。
 	MaxSkillUpstreams = 32
 	// MaxSkillUpstreamMountLen 是上游挂载子路径的最大字节数。
@@ -65,11 +65,11 @@ const (
 )
 
 var (
-	validSkillVersionRE         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	validSkillHubSegmentRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	validUpstreamEnvAuthRE      = regexp.MustCompile(`^env:[A-Za-z_][A-Za-z0-9_]*$`)
-	validUpstreamVaultAuthRE    = regexp.MustCompile(`^\{\{(env|text):([^:{}]+)(?::([^:{}]+))?\}\}$`)
-	validUpstreamAuthHeaderRE   = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+\\-.^_`|~]+$")
+	validSkillVersionRE       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	validSkillHubSegmentRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validUpstreamEnvAuthRE    = regexp.MustCompile(`^env:[A-Za-z_][A-Za-z0-9_]*$`)
+	validUpstreamVaultAuthRE  = regexp.MustCompile(`^\{\{(env|text):([^:{}]+)(?::([^:{}]+))?\}\}$`)
+	validUpstreamAuthHeaderRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+\\-.^_`|~]+$")
 )
 
 // SkillGroup 是 skill 分组的元数据与组级默认安装策略。
