@@ -9,10 +9,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/wii/senv/internal/session"
 	"github.com/wii/senv/internal/skill"
 	"github.com/wii/senv/internal/storage"
+	"golang.org/x/term"
 )
 
 var skillCmd = &cobra.Command{
@@ -30,18 +32,18 @@ for routine machine setup.`,
 }
 
 var (
-	skillSource           string
-	skillGroup            string
-	skillAddExtraGroups   []string
-	skillDescription      string
-	skillForce            bool
-	skillAddDefault       bool
-	skillAddNoDefault     bool
-	skillAddScope         string
-	skillAddInstallPath   string
-	skillAddTargets       []string
-	skillAddExtra         string
-	skillAddExtraFile     string
+	skillSource                string
+	skillGroup                 string
+	skillAddExtraGroups        []string
+	skillDescription           string
+	skillForce                 bool
+	skillAddDefault            bool
+	skillAddNoDefault          bool
+	skillAddScope              string
+	skillAddInstallPath        string
+	skillAddTargets            []string
+	skillAddExtra              string
+	skillAddExtraFile          string
 	skillAddUpstream           string
 	skillAddUpstreamName       string
 	skillAddUpstreamMount      string
@@ -65,11 +67,12 @@ var (
 	skillEditUpstreamAuth       string
 	skillEditUpstreamAuthHeader string
 
-	skillListGroups      []string
-	skillListDefaultOnly bool
-	skillListScope       string
-	skillListJSON        bool
-	skillVersionListJSON bool
+	skillListGroups        []string
+	skillListDefaultOnly   bool
+	skillListScope         string
+	skillListJSON          bool
+	skillListTerminalWidth int
+	skillVersionListJSON   bool
 
 	skillGrpListJSON    bool
 	skillGrpShowJSON    bool
@@ -224,28 +227,28 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 		}
 		upstreamSet := (cmd != nil && cmd.Flags().Changed("upstream")) || strings.TrimSpace(skillAddUpstream) != ""
 		entry, err := mgr.Add(skill.AddOptions{
-			ID:             id,
-			SourceDir:      src,
-			Group:          skillGroup,
-			ExtraGroups:    splitCommaFlags(skillAddExtraGroups),
-			Description:    skillDescription,
-			DescriptionSet: descSet,
-			DefaultInstall: defaultPtr,
-			InstallScope:   skillAddScope,
-			InstallPath:    skillAddInstallPath,
-			Targets:        skillAddTargets,
-			ExtraInfo:      extraVal,
-			ExtraInfoSet:   extraSet,
+			ID:                 id,
+			SourceDir:          src,
+			Group:              skillGroup,
+			ExtraGroups:        splitCommaFlags(skillAddExtraGroups),
+			Description:        skillDescription,
+			DescriptionSet:     descSet,
+			DefaultInstall:     defaultPtr,
+			InstallScope:       skillAddScope,
+			InstallPath:        skillAddInstallPath,
+			Targets:            skillAddTargets,
+			ExtraInfo:          extraVal,
+			ExtraInfoSet:       extraSet,
 			Upstream:           skillAddUpstream,
 			UpstreamName:       skillAddUpstreamName,
 			UpstreamMount:      skillAddUpstreamMount,
 			UpstreamAuth:       skillAddUpstreamAuth,
 			UpstreamAuthHeader: skillAddUpstreamAuthHeader,
 			UpstreamSet:        upstreamSet,
-			Fetch:          skillUpstreamFetchOpts,
-			Version:        skillAddVersion,
-			Note:           skillAddNote,
-			Force:          skillForce,
+			Fetch:              skillUpstreamFetchOpts,
+			Version:            skillAddVersion,
+			Note:               skillAddNote,
+			Force:              skillForce,
 		})
 		if err != nil {
 			auditOp(session.AuditOpSkill, "skill:"+id, false, "add 失败")
@@ -417,6 +420,223 @@ func formatGroupPolicySummary(grp storage.SkillGroup) string {
 	return strings.Join(parts, ", ")
 }
 
+const (
+	defaultSkillListWidth = 120
+	minSkillDescWidth     = 24
+	maxSkillInstallWidth  = 24
+	maxSkillUpstreamWidth = 18
+	maxSkillGroupColWidth = 24
+	skillTableColGap      = "  "
+)
+
+type skillListSection struct {
+	header       string
+	displayGroup string // 空表示多组平铺视图
+	items        []skill.ListedSkill
+}
+
+func resolveSkillListWidth(out io.Writer) int {
+	if skillListTerminalWidth > 0 {
+		return skillListTerminalWidth
+	}
+	if f, ok := out.(*os.File); ok {
+		if w, _, err := term.GetSize(int(f.Fd())); err == nil && w > 0 {
+			return w
+		}
+	}
+	return defaultSkillListWidth
+}
+
+func normalizeTableCell(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateDisplayWidth(s string, maxWidth int) string {
+	s = normalizeTableCell(s)
+	if maxWidth <= 0 || ansi.StringWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth == 1 {
+		return "…"
+	}
+	return ansi.Truncate(s, maxWidth, "…")
+}
+
+func padDisplayRight(s string, width int) string {
+	w := ansi.StringWidth(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
+}
+
+func formatSkillGroupHeader(groupName string, count int, grp storage.SkillGroup) string {
+	header := fmt.Sprintf("[%s] (%d)", groupName, count)
+	if summary := formatGroupPolicySummary(grp); summary != "" {
+		header += "  " + summary
+	}
+	if grp.Description != "" {
+		header += "  — " + normalizeTableCell(grp.Description)
+	}
+	return header
+}
+
+func formatSkillInstallCell(policy storage.SkillEffectivePolicy) string {
+	defTag := "manual"
+	if policy.DefaultInstall {
+		defTag = "default"
+	}
+	return truncateDisplayWidth(defTag+", "+formatInstallLocation(policy), maxSkillInstallWidth)
+}
+
+func formatSkillUpstreamCell(entry storage.SkillEntry) string {
+	ups := entry.EffectiveUpstreams()
+	if len(ups) == 0 {
+		return "-"
+	}
+	if len(ups) == 1 {
+		return truncateDisplayWidth(ups[0].Name, maxSkillUpstreamWidth)
+	}
+	names := make([]string, 0, len(ups))
+	for _, u := range ups {
+		names = append(names, u.Name)
+	}
+	return truncateDisplayWidth(fmt.Sprintf("%d: %s", len(ups), strings.Join(names, ", ")), maxSkillUpstreamWidth)
+}
+
+func formatSkillUpdatedCell(entry storage.SkillEntry) string {
+	if entry.UpdatedAt.IsZero() {
+		return "-"
+	}
+	return entry.UpdatedAt.Local().Format("2006-01-02")
+}
+
+func formatSkillGroupCell(it skill.ListedSkill, displayGroup string) string {
+	primary := it.Entry.NormalizedGroup()
+	if displayGroup == "" {
+		if len(it.ExtraGroups) > 0 {
+			return truncateDisplayWidth(fmt.Sprintf("%s (+%s)", primary, strings.Join(it.ExtraGroups, ",")), maxSkillGroupColWidth)
+		}
+		return truncateDisplayWidth(primary, maxSkillGroupColWidth)
+	}
+	if primary != displayGroup {
+		others := make([]string, 0, len(it.ExtraGroups))
+		for _, eg := range it.ExtraGroups {
+			if eg != displayGroup {
+				others = append(others, eg)
+			}
+		}
+		label := "primary:" + primary
+		if len(others) > 0 {
+			label += " (+" + strings.Join(others, ",") + ")"
+		}
+		return truncateDisplayWidth(label, maxSkillGroupColWidth)
+	}
+	if len(it.ExtraGroups) > 0 {
+		return truncateDisplayWidth("+"+strings.Join(it.ExtraGroups, ","), maxSkillGroupColWidth)
+	}
+	return "-"
+}
+
+func renderSkillListTable(out io.Writer, sections []skillListSection, showGroupCol bool, groupColTitle string, termWidth int) {
+	headers := []string{"SKILL", "VER"}
+	if showGroupCol {
+		headers = append(headers, groupColTitle)
+	}
+	headers = append(headers, "INSTALL", "UPSTREAM", "UPDATED")
+
+	type renderedRow struct {
+		cells []string
+		desc  string
+	}
+	sectionRows := make([][]renderedRow, len(sections))
+	colWidths := make([]int, len(headers))
+	for i, h := range headers {
+		colWidths[i] = ansi.StringWidth(h)
+	}
+	maxDescW := ansi.StringWidth("DESCRIPTION")
+
+	for si, sec := range sections {
+		rows := make([]renderedRow, 0, len(sec.items))
+		for _, it := range sec.items {
+			ver := it.Entry.CurrentVersion
+			if ver == "" {
+				ver = "-"
+			}
+			cells := make([]string, 0, len(headers))
+			cells = append(cells, normalizeTableCell(it.Entry.ID), normalizeTableCell(ver))
+			if showGroupCol {
+				cells = append(cells, formatSkillGroupCell(it, sec.displayGroup))
+			}
+			cells = append(cells,
+				formatSkillInstallCell(it.Policy),
+				formatSkillUpstreamCell(it.Entry),
+				formatSkillUpdatedCell(it.Entry),
+			)
+			for i, c := range cells {
+				if w := ansi.StringWidth(c); w > colWidths[i] {
+					colWidths[i] = w
+				}
+			}
+			desc := normalizeTableCell(it.Entry.Description)
+			if desc == "" {
+				desc = "-"
+			}
+			if w := ansi.StringWidth(desc); w > maxDescW {
+				maxDescW = w
+			}
+			rows = append(rows, renderedRow{cells: cells, desc: desc})
+		}
+		sectionRows[si] = rows
+	}
+
+	gapW := ansi.StringWidth(skillTableColGap)
+	fixedTotal := len(colWidths) * gapW
+	for _, w := range colWidths {
+		fixedTotal += w
+	}
+	descBudget := termWidth - fixedTotal
+	if descBudget < minSkillDescWidth {
+		descBudget = minSkillDescWidth
+	}
+	descColW := maxDescW
+	if descColW > descBudget {
+		descColW = descBudget
+	}
+	if minHeaderW := ansi.StringWidth("DESCRIPTION"); descColW < minHeaderW {
+		descColW = minHeaderW
+	}
+
+	var headerParts, sepParts []string
+	for i, h := range headers {
+		headerParts = append(headerParts, padDisplayRight(h, colWidths[i]))
+		sepParts = append(sepParts, strings.Repeat("─", colWidths[i]))
+	}
+	headerParts = append(headerParts, "DESCRIPTION")
+	sepParts = append(sepParts, strings.Repeat("─", descColW))
+	headerLine := strings.Join(headerParts, skillTableColGap)
+	sepLine := strings.Join(sepParts, skillTableColGap)
+
+	for si, sec := range sections {
+		if si > 0 {
+			fmt.Fprintln(out)
+		}
+		if sec.header != "" {
+			fmt.Fprintln(out, sec.header)
+		}
+		fmt.Fprintln(out, headerLine)
+		fmt.Fprintln(out, sepLine)
+		for _, r := range sectionRows[si] {
+			parts := make([]string, 0, len(r.cells)+1)
+			for i, c := range r.cells {
+				parts = append(parts, padDisplayRight(c, colWidths[i]))
+			}
+			parts = append(parts, truncateDisplayWidth(r.desc, descColW))
+			fmt.Fprintln(out, strings.Join(parts, skillTableColGap))
+		}
+	}
+}
+
 var skillListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List skills grouped by group with install policy",
@@ -436,83 +656,58 @@ var skillListCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		out := cmd.OutOrStdout()
 		if skillListJSON {
-			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc := json.NewEncoder(out)
 			enc.SetIndent("", "  ")
 			return enc.Encode(items)
 		}
 		if len(items) == 0 {
-			fmt.Println("No skills found")
+			fmt.Fprintln(out, "No skills found")
 			return nil
 		}
 
-		printSkillItem := func(it skill.ListedSkill, displayGroup string) {
-			defTag := "manual"
-			if it.Policy.DefaultInstall {
-				defTag = "default"
-			}
-			label := it.Entry.ID
-			if it.Entry.CurrentVersion != "" {
-				label += "@" + it.Entry.CurrentVersion
-			}
-			extraSuffix := ""
-			if displayGroup != "" && it.Entry.NormalizedGroup() != displayGroup {
-				extraSuffix = fmt.Sprintf(" (primary: %s)", it.Entry.NormalizedGroup())
-			}
-			if len(it.ExtraGroups) > 0 {
-				extraSuffix += fmt.Sprintf(" (+%s)", strings.Join(it.ExtraGroups, ","))
-			}
-			fmt.Printf("    %s [%s] (%s, %s)%s\n", label, it.Entry.NormalizedGroup(), defTag, formatInstallLocation(it.Policy), extraSuffix)
-			if it.Entry.Description != "" {
-				fmt.Printf("      Description: %s\n", it.Entry.Description)
-			}
-			if ups := it.Entry.EffectiveUpstreams(); len(ups) == 1 {
-				u := ups[0]
-				fmt.Printf("      Upstream: %s [%s] <- %s\n", u.Name, u.Mount, u.Source)
-			} else if len(ups) > 1 {
-				names := make([]string, 0, len(ups))
-				for _, u := range ups {
-					names = append(names, u.Name)
-				}
-				fmt.Printf("      Upstreams (%d): %s\n", len(ups), strings.Join(names, ", "))
-			}
-			fmt.Printf("      Updated: %s\n", it.Entry.UpdatedAt)
-		}
+		termWidth := resolveSkillListWidth(out)
 
 		if len(filterGroups) == 1 {
 			g, _ := storage.ValidateSkillGroup(filterGroups[0])
-			grpMeta := groups[g]
-			header := fmt.Sprintf("  [%s] (%d)", g, len(items))
-			if summary := formatGroupPolicySummary(grpMeta); summary != "" {
-				header += "  " + summary
-			}
-			if grpMeta.Description != "" {
-				header += "  — " + grpMeta.Description
-			}
-			fmt.Println("Skills:")
-			fmt.Println(header)
+			showGroups := false
 			for _, it := range items {
-				printSkillItem(it, g)
+				if it.Entry.NormalizedGroup() != g || len(it.ExtraGroups) > 0 {
+					showGroups = true
+					break
+				}
 			}
+			sec := skillListSection{
+				header:       formatSkillGroupHeader(g, len(items), groups[g]),
+				displayGroup: g,
+				items:        items,
+			}
+			renderSkillListTable(out, []skillListSection{sec}, showGroups, "GROUPS", termWidth)
 			return nil
 		}
 
 		if len(filterGroups) > 1 {
-			fmt.Printf("Skills (groups: %s; %d total):\n", strings.Join(filterGroups, ", "), len(items))
-			for _, it := range items {
-				printSkillItem(it, "")
+			sec := skillListSection{
+				header: fmt.Sprintf("Skills (groups: %s; %d total)", strings.Join(filterGroups, ", "), len(items)),
+				items:  items,
 			}
+			renderSkillListTable(out, []skillListSection{sec}, true, "GROUP", termWidth)
 			return nil
 		}
 
 		byGroup := map[string][]skill.ListedSkill{}
 		var groupNames []string
+		showGroups := false
 		for _, it := range items {
 			g := it.Entry.NormalizedGroup()
 			if _, ok := byGroup[g]; !ok {
 				groupNames = append(groupNames, g)
 			}
 			byGroup[g] = append(byGroup[g], it)
+			if len(it.ExtraGroups) > 0 {
+				showGroups = true
+			}
 		}
 		sort.Slice(groupNames, func(i, j int) bool {
 			if groupNames[i] == storage.SkillDefaultGroup {
@@ -524,21 +719,15 @@ var skillListCmd = &cobra.Command{
 			return groupNames[i] < groupNames[j]
 		})
 
-		fmt.Println("Skills:")
+		sections := make([]skillListSection, 0, len(groupNames))
 		for _, g := range groupNames {
-			grpMeta := groups[g]
-			header := fmt.Sprintf("  [%s] (%d)", g, len(byGroup[g]))
-			if summary := formatGroupPolicySummary(grpMeta); summary != "" {
-				header += "  " + summary
-			}
-			if grpMeta.Description != "" {
-				header += "  — " + grpMeta.Description
-			}
-			fmt.Println(header)
-			for _, it := range byGroup[g] {
-				printSkillItem(it, g)
-			}
+			sections = append(sections, skillListSection{
+				header:       formatSkillGroupHeader(g, len(byGroup[g]), groups[g]),
+				displayGroup: g,
+				items:        byGroup[g],
+			})
 		}
+		renderSkillListTable(out, sections, showGroups, "GROUPS", termWidth)
 		return nil
 	},
 }

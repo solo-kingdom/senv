@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/wii/senv/internal/provider"
 	"github.com/wii/senv/internal/skill"
@@ -44,7 +47,7 @@ func resetSkillFlags(t *testing.T) {
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
 		skillEditUpstream, skillEditUpstreamMount, skillEditUpstreamAuth, skillEditUpstreamAuthHeader = "", "", "", ""
-		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON = nil, false, "", false
+		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON, skillListTerminalWidth = nil, false, "", false, 0
 		skillVersionListJSON = false
 		skillGrpListJSON, skillGrpShowJSON = false, false
 		skillGrpDescription, skillGrpDefault, skillGrpEditDefault = "", false, ""
@@ -414,15 +417,17 @@ func TestSkillCustomGroupCommandsAndMultiGroupFiltering(t *testing.T) {
 	}
 	skillCheckUpGroup = nil
 
-	// 6. skill list --group 多组过滤
+	// 6. skill list --group 多组过滤（表格输出，SKILL 与 VER 分列）
 	skillListGroups = []string{"work,ops"}
 	listOut := captureStdout(t, func() {
 		if err := skillListCmd.RunE(&cobra.Command{}, nil); err != nil {
 			t.Fatalf("skill list multi-group: %v", err)
 		}
 	})
-	if !strings.Contains(listOut, "alpha@v1") || !strings.Contains(listOut, "beta@v1") || !strings.Contains(listOut, "gamma@v1") {
-		t.Fatalf("multi-group skill list missing entries:\n%s", listOut)
+	for _, want := range []string{"SKILL", "VER", "GROUP", "DESCRIPTION", "alpha", "beta", "gamma"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("multi-group skill list missing %q:\n%s", want, listOut)
+		}
 	}
 	skillListGroups = nil
 
@@ -443,5 +448,146 @@ func TestSkillCustomGroupCommandsAndMultiGroupFiltering(t *testing.T) {
 	skillGrpMemberClear = true
 	if err := skillGroupMemberSetCmd.RunE(mc, []string{"work"}); err != nil {
 		t.Fatalf("group member set --clear: %v", err)
+	}
+}
+
+func TestRenderSkillListTableOneLinePerSkillAndTruncatesCJK(t *testing.T) {
+	ts := time.Date(2026, 12, 16, 18, 4, 49, 0, time.UTC)
+	longCJK := "个人助手入口。用于回答/处理与 wii 个人环境相关的事：身份与偏好、个人服务目录、设备/服务/基础设施/项目/人/agent 台账、决策与待办、部署与巡检路由。\n第二行说明不应换行显示"
+	sections := []skillListSection{
+		{
+			header:       "[base] (2)  default=yes, install=global  — 个人工作底座与事实源路由",
+			displayGroup: "base",
+			items: []skill.ListedSkill{
+				{
+					Entry: storage.SkillEntry{
+						ID:             "butler",
+						Group:          "base",
+						CurrentVersion: "v89",
+						Description:    longCJK,
+						UpdatedAt:      ts,
+					},
+					Policy: storage.SkillEffectivePolicy{
+						DefaultInstall: true,
+						InstallScope:   storage.SkillScopeGlobal,
+					},
+				},
+				{
+					Entry: storage.SkillEntry{
+						ID:             "feg-ml-ops",
+						Group:          "base",
+						CurrentVersion: "v3",
+						Description:    "Azkaban 调度控制面",
+						Upstreams: []storage.SkillUpstream{
+							{Name: "azkaban-manager", Mount: "references/azkaban-manager", Source: "https://example.com/a"},
+						},
+						UpdatedAt: ts,
+					},
+					Policy: storage.SkillEffectivePolicy{
+						DefaultInstall: false,
+						InstallScope:   storage.SkillScopeGlobal,
+					},
+				},
+			},
+		},
+		{
+			header:       "[feg] (1)  default=no, install=global",
+			displayGroup: "feg",
+			items: []skill.ListedSkill{
+				{
+					Entry: storage.SkillEntry{
+						ID:             "feg-sites",
+						Group:          "feg",
+						CurrentVersion: "v3",
+						Description:    "",
+						Upstreams: []storage.SkillUpstream{
+							{Name: "docs-site", Mount: "references/docs-site", Source: "https://example.com/1"},
+							{Name: "x-publisher", Mount: "references/x-publisher", Source: "https://example.com/2"},
+						},
+						UpdatedAt: ts,
+					},
+					Policy: storage.SkillEffectivePolicy{
+						DefaultInstall: false,
+						InstallScope:   storage.SkillScopeProject,
+						InstallPath:    "~/code",
+					},
+				},
+			},
+		},
+	}
+
+	const termWidth = 100
+	var buf bytes.Buffer
+	renderSkillListTable(&buf, sections, false, "GROUPS", termWidth)
+	out := buf.String()
+
+	if !utf8.ValidString(out) {
+		t.Fatalf("table output is not valid UTF-8:\n%s", out)
+	}
+
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	// section1: header + colHeader + sep + 2 rows = 5
+	// blank line = 1
+	// section2: header + colHeader + sep + 1 row = 4
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 lines (one line per skill), got %d:\n%s", len(lines), out)
+	}
+
+	// 两组的表头与分割线列宽完全对齐
+	if lines[1] != lines[7] {
+		t.Fatalf("section headers not aligned:\n  %q\n  %q", lines[1], lines[7])
+	}
+	if lines[2] != lines[8] {
+		t.Fatalf("section separators not aligned:\n  %q\n  %q", lines[2], lines[8])
+	}
+
+	// 每条 skill 数据行宽度不超过终端宽度
+	for _, idx := range []int{3, 4, 9} {
+		if w := ansi.StringWidth(lines[idx]); w > termWidth {
+			t.Errorf("row %d width %d exceeds %d:\n%s", idx, w, termWidth, lines[idx])
+		}
+	}
+
+	// 长中文描述被截断并以 … 结尾，且不含第二行内容
+	if !strings.HasSuffix(lines[3], "…") {
+		t.Errorf("long description row should end with ellipsis:\n%s", lines[3])
+	}
+	if strings.Contains(lines[3], "第二行说明") {
+		t.Errorf("long description should be truncated before second line:\n%s", lines[3])
+	}
+	// 上游展示与空描述兜底
+	if !strings.Contains(lines[4], "azkaban-manager") {
+		t.Errorf("single upstream name missing:\n%s", lines[4])
+	}
+	if !strings.Contains(lines[9], "2: docs-site,") || !strings.HasSuffix(lines[9], "  -") {
+		t.Errorf("multi upstream or empty description placeholder missing:\n%s", lines[9])
+	}
+}
+
+func TestRenderSkillListTableShowsExtraGroups(t *testing.T) {
+	ts := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	sec := skillListSection{
+		header:       "[work] (2)",
+		displayGroup: "work",
+		items: []skill.ListedSkill{
+			{
+				Entry:       storage.SkillEntry{ID: "alpha", Group: "core", CurrentVersion: "v1", Description: "from core", UpdatedAt: ts},
+				Policy:      storage.SkillEffectivePolicy{InstallScope: storage.SkillScopeGlobal},
+				ExtraGroups: []string{"work", "ops"},
+			},
+			{
+				Entry:       storage.SkillEntry{ID: "gamma", Group: "work", CurrentVersion: "v2", Description: "in work", UpdatedAt: ts},
+				Policy:      storage.SkillEffectivePolicy{DefaultInstall: true, InstallScope: storage.SkillScopeGlobal},
+				ExtraGroups: []string{"default"},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	renderSkillListTable(&buf, []skillListSection{sec}, true, "GROUPS", 120)
+	out := buf.String()
+	for _, want := range []string{"GROUPS", "primary:core (+ops)", "+default"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in output:\n%s", want, out)
+		}
 	}
 }
