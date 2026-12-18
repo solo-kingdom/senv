@@ -793,3 +793,104 @@ func TestSkillUpstreamGitHubCLIBatchCacheAndPull(t *testing.T) {
 		t.Fatalf("expected 3 updated skills in pull output:\n%s", pullBuf.String())
 	}
 }
+
+func TestSkillAddUpstreamMountDisplayAndHint(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	upDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(upDir, "SKILL.md"), []byte("---\nname: root-mirror\nversion: \"1.0.0\"\n---\n# upstream\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "SKILL.md"), []byte("---\nname: with-src\nversion: \"1.0.0\"\n---\n# custom root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. bundled --upstream without --source/--mount: shows references/<id> mount and stub hint
+	skillSource = ""
+	skillAddUpstream = upDir
+	skillAddUpstreamMount = ""
+	skillAddMode = ""
+	outDefault := captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"implicit-ref"}); err != nil {
+			t.Fatalf("add implicit-ref: %v", err)
+		}
+	})
+	if !strings.Contains(outDefault, "[mount=references/implicit-ref]") {
+		t.Fatalf("expected [mount=references/implicit-ref] in output, got: %q", outDefault)
+	}
+	if !strings.Contains(outDefault, "pass --mount . for a root-mirror skill") {
+		t.Fatalf("expected root-mirror hint in output, got: %q", outDefault)
+	}
+
+	// 2. bundled --upstream --mount .: shows [mount=.] and suppresses stub hint
+	skillSource = ""
+	skillAddUpstream = upDir
+	skillAddUpstreamMount = storage.SkillUpstreamRootMount
+	outRoot := captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"root-mirror"}); err != nil {
+			t.Fatalf("add root-mirror: %v", err)
+		}
+	})
+	if !strings.Contains(outRoot, "[mount=.]") {
+		t.Fatalf("expected [mount=.] in output, got: %q", outRoot)
+	}
+	if strings.Contains(outRoot, "stub root SKILL.md") {
+		t.Fatalf("unexpected stub hint for --mount .: %q", outRoot)
+	}
+
+	// 3. bundled --source + --upstream without --mount: shows mount without stub hint
+	skillSource = srcDir
+	skillAddUpstream = upDir
+	skillAddUpstreamMount = ""
+	outWithSrc := captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"with-src"}); err != nil {
+			t.Fatalf("add with-src: %v", err)
+		}
+	})
+	if !strings.Contains(outWithSrc, "[mount=references/with-src]") {
+		t.Fatalf("expected [mount=references/with-src] in output, got: %q", outWithSrc)
+	}
+	if strings.Contains(outWithSrc, "stub root SKILL.md") {
+		t.Fatalf("unexpected stub hint when --source is provided: %q", outWithSrc)
+	}
+
+	// 4. external mode: shows [mount=.] and never emits bundled stub hint
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+	tb := makeCLITestTarGz(t, "acme-ext-"+sha[:7], map[string]string{
+		"pkg/SKILL.md": "---\nname: ext-demo\nversion: \"1.0.0\"\n---\n# ext\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/ext/commits/HEAD":
+			_, _ = w.Write([]byte(sha))
+		case "/repos/acme/ext/tarball/" + sha:
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(tb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	skillUpstreamFetchOpts = skill.FetchOptions{
+		HTTPClient:    srv.Client(),
+		GitHubAPIBase: srv.URL,
+		CacheDir:      t.TempDir(),
+	}
+	skillSource = ""
+	skillAddMode = storage.SkillStorageExternal
+	skillAddUpstream = "github://acme/ext/pkg"
+	skillAddUpstreamMount = ""
+	outExt := captureStdout(t, func() {
+		if err := skillAddCmd.RunE(&cobra.Command{}, []string{"ext-demo"}); err != nil {
+			t.Fatalf("add ext-demo: %v", err)
+		}
+	})
+	if !strings.Contains(outExt, "Added external skill ext-demo [default] [mount=.]") {
+		t.Fatalf("expected external mount output, got: %q", outExt)
+	}
+	if strings.Contains(outExt, "stub root SKILL.md") {
+		t.Fatalf("unexpected stub hint for external skill: %q", outExt)
+	}
+}

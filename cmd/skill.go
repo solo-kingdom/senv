@@ -233,6 +233,7 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			}
 		}
 		upstreamSet := (cmd != nil && cmd.Flags().Changed("upstream")) || strings.TrimSpace(skillAddUpstream) != ""
+		mountExplicit := (cmd != nil && cmd.Flags().Changed("mount")) || strings.TrimSpace(skillAddUpstreamMount) != ""
 		entry, err := mgr.Add(skill.AddOptions{
 			ID:                 id,
 			SourceDir:          src,
@@ -269,11 +270,23 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			verSuffix = "@" + entry.CurrentVersion
 		}
 		auditOp(session.AuditOpSkill, target, true, "add")
+		ups := entry.EffectiveUpstreams()
+		mountSuffix := ""
+		if len(ups) > 0 {
+			mounts := make([]string, len(ups))
+			for i, u := range ups {
+				mounts[i] = u.Mount
+			}
+			mountSuffix = fmt.Sprintf(" [mount=%s]", strings.Join(mounts, ","))
+		}
 		if entry.IsExternal() {
-			fmt.Printf("✓ Added external skill %s [%s] (%d files, %d bytes; not stored in vault)\n",
-				entry.ID, entry.NormalizedGroup(), entry.ExternalFiles, entry.ExternalSize)
+			fmt.Printf("✓ Added external skill %s [%s]%s (%d files, %d bytes; not stored in vault)\n",
+				entry.ID, entry.NormalizedGroup(), mountSuffix, entry.ExternalFiles, entry.ExternalSize)
 		} else {
-			fmt.Printf("✓ Added skill %s%s [%s]\n", entry.ID, verSuffix, entry.NormalizedGroup())
+			fmt.Printf("✓ Added skill %s%s [%s]%s\n", entry.ID, verSuffix, entry.NormalizedGroup(), mountSuffix)
+			if src == "" && upstreamSet && !mountExplicit && len(ups) == 1 && !ups[0].IsRoot() {
+				fmt.Printf("  hint: upstream mounted under %s with a stub root SKILL.md; pass --mount . for a root-mirror skill\n", ups[0].Mount)
+			}
 		}
 		return nil
 	},
