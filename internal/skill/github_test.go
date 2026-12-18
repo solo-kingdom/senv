@@ -535,3 +535,116 @@ func TestGitHubRateLimitHints(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubUpstreamLargeTarballFallbackToTreesAPI(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+
+	sha := strings.Repeat("c", 40)
+	var tarballHits int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/org/huge/commits/HEAD":
+			w.Header().Set("Content-Type", "application/vnd.github.sha")
+			_, _ = w.Write([]byte(sha + "\n"))
+		case "/repos/org/huge/tarball/" + sha:
+			atomic.AddInt32(&tarballHits, 1)
+			// 通过 Content-Length 声明 >64 MiB，触发零正文下载直接回退 Trees API
+			w.Header().Set("Content-Type", "application/gzip")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", MaxGitHubTarballBytes+1024))
+			w.WriteHeader(http.StatusOK)
+		case "/repos/org/huge/git/trees/" + sha:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"sha":"` + sha + `","tree":[
+				{"path":"archify","mode":"040000","type":"tree","sha":"tree-archify"},
+				{"path":"archify-pr","mode":"040000","type":"tree","sha":"tree-archify-pr"},
+				{"path":"sym-dir","mode":"120000","type":"blob","sha":"blob-sym"}
+			],"truncated":false}`))
+		case "/repos/org/huge/git/trees/tree-archify":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"sha":"tree-archify","tree":[
+				{"path":"SKILL.md","mode":"100644","type":"blob","sha":"blob-skill-1","size":48},
+				{"path":"scripts","mode":"040000","type":"tree","sha":"tree-scripts"},
+				{"path":"scripts/run.sh","mode":"100755","type":"blob","sha":"blob-run","size":22}
+			],"truncated":false}`))
+		case "/repos/org/huge/git/trees/tree-archify-pr":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"sha":"tree-archify-pr","tree":[
+				{"path":"SKILL.md","mode":"100644","type":"blob","sha":"blob-skill-2","size":51}
+			],"truncated":false}`))
+		case "/repos/org/huge/git/blobs/blob-skill-1":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("---\nname: archify\nversion: 1.0.0\n---\n# archify\n"))
+		case "/repos/org/huge/git/blobs/blob-run":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("#!/bin/sh\necho archify\n"))
+		case "/repos/org/huge/git/blobs/blob-skill-2":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("---\nname: archify-pr\nversion: 1.0.0\n---\n# archify-pr\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cache := NewUpstreamFetchCache()
+	opts := FetchOptions{
+		HTTPClient:    srv.Client(),
+		GitHubAPIBase: srv.URL,
+		Cache:         cache,
+	}
+
+	// 1. 首个 skill 触发 tarball > 64 MiB 自动回退 Trees+Blobs API
+	got1, err := FetchUpstreamSpec(context.Background(), "archify", storage.SkillUpstream{
+		Name:   "archify",
+		Source: "github://org/huge/archify",
+		Mount:  ".",
+	}, opts)
+	if err != nil {
+		t.Fatalf("FetchUpstreamSpec archify fallback failed: %v", err)
+	}
+	if got1.Fingerprint != sha {
+		t.Fatalf("fingerprint = %q, want %q", got1.Fingerprint, sha)
+	}
+	_, files1, execs1, err := ReadArchiveFilesWithModes(got1.Archive)
+	if err != nil {
+		t.Fatalf("ReadArchiveFilesWithModes: %v", err)
+	}
+	if _, ok := files1["SKILL.md"]; !ok {
+		t.Fatalf("missing SKILL.md in fallback archive")
+	}
+	if !execs1["scripts/run.sh"] {
+		t.Fatalf("expected scripts/run.sh to preserve 0755 executable bit")
+	}
+
+	// 2. 同仓第二个 skill 命中 tooLarge 缓存，不再重复请求 tarball
+	if _, err := FetchUpstreamSpec(context.Background(), "archify-pr", storage.SkillUpstream{
+		Name:   "archify-pr",
+		Source: "github://org/huge/archify-pr",
+		Mount:  ".",
+	}, opts); err != nil {
+		t.Fatalf("FetchUpstreamSpec archify-pr fallback failed: %v", err)
+	}
+	if hits := atomic.LoadInt32(&tarballHits); hits != 1 {
+		t.Fatalf("expected tarball endpoint hit once (cached tooLarge), got %d", hits)
+	}
+
+	// 3. symlink 祖先被拒绝
+	if _, err := FetchUpstreamSpec(context.Background(), "sym", storage.SkillUpstream{
+		Name:   "sym",
+		Source: "github://org/huge/sym-dir/sub",
+		Mount:  ".",
+	}, opts); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink ancestor rejection, got: %v", err)
+	}
+
+	// 4. 缺失 subpath 返回 ErrUpstreamMissing
+	if _, err := FetchUpstreamSpec(context.Background(), "missing", storage.SkillUpstream{
+		Name:   "missing",
+		Source: "github://org/huge/no-such-dir",
+		Mount:  ".",
+	}, opts); !errors.Is(err, ErrUpstreamMissing) {
+		t.Fatalf("expected ErrUpstreamMissing, got: %v", err)
+	}
+}
