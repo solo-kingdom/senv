@@ -432,8 +432,9 @@ senv mcp list-tools                       # 查看 MCP 暴露的工具清单
 ```bash
 senv skill group add public --description "公开通用 skill" --default-install --scope global
 senv skill group add proj-a --description "项目 A 专用" --default-install --scope project --install-path ~/proj-a
-senv skill add my-skill --source ./my-skill --group base --version 1.0.0 --note "初版" --description "说明"   # SKILL.md 的 frontmatter name 必须等于 id
-senv skill add taskrail --upstream github://sunzhenkai/solo-skills/skills/taskrail --mount . --group public  # 直接从 GitHub 子目录拉取入库并绑定上游
+senv skill add my-skill --source ./my-skill --group base --version 1.0.0 --note "初版" --description "说明"   # 私有 skill 密文入库（bundled）
+senv skill add archify --mode external --upstream github://tt-a1i/archify/archify --group public            # 公开远端 skill 外部指针模式（不写 .enc，索引锁 commit SHA + SHA-256）
+senv skill edit taskrail --mode external            # 将已有单根远端 bundled skill 零网络切为 external 指针并清理 vault .enc
 senv skill check-upstream --group public             # 批量检查上游漂移（同仓共享缓存，SHA 未变零下载快判）
 senv skill pull --group public --dry-run             # 预览上游更新计划（确认后改 --yes 写入新版本）
 senv skill edit my-skill --default-install false --scope project --install-path ~/code  # 只改元数据不动归档
@@ -462,7 +463,7 @@ senv skill remove my-skill               # 只删 vault 条目，已 apply 的�
 - **apply 选择器与自动路由**：多个 id、`--group`、`--default`、`--all` 四选一。未传 `--scope` 时按每条 skill 生效策略自动路由：全局进 `$HOME`，带 `install_path` 的项目 skill 装入对应目录（目录不存在则 `skip-missing-path` 跳过），无 `install_path` 的项目 skill 报 `skip-project-only`；显式 `--scope global` 选中项目 skill 时默认 `skip-scope-mismatch`（加 `--force-scope` 才强装）。
 - **apply 的冲突策略与 `--adopt`**：默认目标是符号链接、非目录或没有 `.senv-owned` 标记的已有目录时只警告并跳过；显式传 `--adopt` 可把无 `.senv-owned` 的**普通目录**先备份到 `~/.local/state/senv/skill-apply/backups/` 再原子替换接管（符号链接与非目录目标仍一律跳过）。带标记且内容有变化时，同样先备份旧目录再换入新版本。全局家目录取自操作系统，项目根取自当前工作目录，均不受 `--path` 影响。
 - **存量软链不会自动迁移**：已有的手工软链 skill 不会被接管，要纳入请自行 `skill add` 并先处理原软链。
-- **体积上限**：目录打包后明文不超过 1 MiB；`skill` 类条目在 server 上的密文上限是 1.5 MiB（其它类型仍是 512 KiB）。
+- **双存储模式与体积上限（ADR-0045）**：默认 `bundled` 模式加密入 vault（压缩 ≤ 1 MiB、解压 ≤ 8 MiB、条目 ≤ 1024、服务端密文 ≤ 1.5 MiB），适合私有/本地/多上游 skill；`--mode external` 指针模式仅限单根远端上游（`github://`/`skillhub://`/`http(s)://`），不写 `.enc` 入 vault，索引锁指纹与 SHA-256，`apply` 走本机内容寻址缓存或按锁定指纹直拉落盘（安全上限 128 MiB 总内容 / 32 MiB 单文件 / 8192 条目，支持带大型 vendor 的外部 skill）。支持 `senv skill edit <id> --mode external|bundled` 双向互转。
 - **用 server provider 时，先升级 senv-server，再 `skill add` / `senv sync`**：旧 server 不认识 `skill` / `skill_index`，会拒绝整批 push（git provider 无此限制，发布顺序见 [docs/senv-server.md](docs/senv-server.md)）。
 - **批量提示**：一次 `senv sync` push 是一个请求，server 请求体默认上限 64 MB；满额 skill 一次攒到约 40 条以上可能触达上限，请分几次入库、同步。
 - `description` 写在明文索引里，不要放密钥；skill 目录内容本身是加密的。

@@ -47,7 +47,7 @@ TBD - created by archiving change senv-skills-config-apply-e2e. Update Purpose a
 
 ### Requirement: 安全展开
 
-`apply` 展开前 MUST 对归档再次执行 `Validate`；校验失败时 MUST NOT 创建任何 skill 目录。展开 MUST 只采用 `Mode.Perm()`（不得产生 setuid/setgid/sticky，不得有组/其他写位，属主始终可读写），保留可执行位；MUST 先写临时目录，再 rename 到目标；成功后目标下 MUST 存在空的 `.senv-owned`。归档含保留名 `.senv-owned` MUST 被拒绝。
+`apply` 展开前 MUST 对归档（`bundled`）或缓存目录（`external`）执行校验；校验失败时 MUST NOT 创建任何 skill 目录。`external` 模式 MUST 通过本机内容寻址缓存或按索引锁定指纹/版本从远端拉取并强校验 `SubtreeHash == last_synced_sha256`（fail-closed）后流式复制到目标目录，并在 `.senv-owned` 写入含 `sha256` 的 JSON 元数据。展开 MUST 只采用 `Mode.Perm()`（不得产生 setuid/setgid/sticky，不得有组/其他写位，属主始终可读写），保留可执行位；MUST 先写临时目录，再 rename 到目标。归档或源目录含保留名 `.senv-owned` 或符号链接 MUST 被拒绝。
 
 #### Scenario: 恶意归档
 - **WHEN** 归档含符号链接、`..` 路径、name 与 id 不符的 SKILL.md 或 `.senv-owned`

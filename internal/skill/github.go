@@ -34,11 +34,15 @@ const (
 	maxGitHubTreeJSONBytes = 16 << 20
 	// defaultGitHubTarballTimeout 是未注入 HTTPClient 时下载整仓 tarball 的默认超时。
 	defaultGitHubTarballTimeout = 60 * time.Second
+	// githubBlobConcurrency 是 Trees API 回退下载多个文件时的并发度。
+	githubBlobConcurrency = 8
 )
 
 var (
 	// defaultGitHubAPIBase 是 GitHub REST API 基础地址；测试可通过 FetchOptions.GitHubAPIBase 覆写。
-	defaultGitHubAPIBase     = "https://api.github.com"
+	defaultGitHubAPIBase = "https://api.github.com"
+	// defaultGitHubRawBase 是 GitHub 公开原始文件基础地址（不消耗 REST API 配额）。
+	defaultGitHubRawBase     = "https://raw.githubusercontent.com"
 	validGitHubSHARE         = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	errGitHubTarballTooLarge = errors.New("github tarball exceeds size limit")
 )
@@ -423,14 +427,22 @@ func downloadGitHubTarball(ctx context.Context, ghRef githubUpstreamRef, sha str
 }
 
 func fetchGitHubArchiveAtSHA(ctx context.Context, ghRef githubUpstreamRef, sha string, spec storage.SkillUpstream, opts FetchOptions) ([]byte, error) {
+	files, execModes, err := fetchGitHubFilesAtSHA(ctx, ghRef, sha, spec, opts, BundledFetchLimits)
+	if err != nil {
+		return nil, err
+	}
+	return PackFiles(files, execModes)
+}
+
+func fetchGitHubFilesAtSHA(ctx context.Context, ghRef githubUpstreamRef, sha string, spec storage.SkillUpstream, opts FetchOptions, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
 	tarball, err := downloadGitHubTarball(ctx, ghRef, sha, spec, opts)
 	if err != nil {
 		if errors.Is(err, errGitHubTarballTooLarge) {
-			return fetchGitHubSubpathViaTreesAPI(ctx, ghRef, sha, spec, opts)
+			return fetchGitHubSubpathViaTreesAPIWithLimits(ctx, ghRef, sha, spec, opts, limits)
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return extractGitHubSubpathArchive(tarball, ghRef)
+	return extractGitHubSubpathFiles(tarball, ghRef, limits)
 }
 
 type githubTreeEntry struct {
@@ -507,31 +519,107 @@ func fetchGitHubBlobRaw(ctx context.Context, client *http.Client, apiBase *url.U
 		return nil, formatGitHubHTTPError("download GitHub blob", spec.Source, resp, authHdr != "")
 	}
 	if resp.ContentLength > limit {
-		return nil, errUncompressedTooLarge(resp.ContentLength)
+		return nil, errLimitExceeded(limit, resp.ContentLength, relPath)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read GitHub blob %q (%s): %w", spec.Source, relPath, err)
 	}
 	if int64(len(data)) > limit {
-		return nil, errUncompressedTooLarge(int64(len(data)))
+		return nil, errLimitExceeded(limit, int64(len(data)), relPath)
 	}
 	return data, nil
+}
+
+func errLimitExceeded(limit, actual int64, relPath string) error {
+	if limit == MaxUncompressedArchiveBytes {
+		return errUncompressedTooLarge(actual)
+	}
+	if relPath != "" {
+		return fmt.Errorf("skill file %q exceeds size limit (%d > %d bytes)", relPath, actual, limit)
+	}
+	return fmt.Errorf("skill content exceeds size limit (%d > %d bytes)", actual, limit)
+}
+
+func escapeGitHubFilePath(p string) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
+}
+
+// fetchGitHubPublicRawFile 尝试直接从 raw.githubusercontent.com 拉取公开仓库原始文件（零 API 配额消耗）。
+// 若返回 403/404（如私有仓库）返回 fallback=true 交由 Git Blobs API 回退处理。
+func fetchGitHubPublicRawFile(ctx context.Context, client *http.Client, rawBase *url.URL, ghRef githubUpstreamRef, sha, relPath string, limit int64) (data []byte, fallback bool, err error) {
+	fullPath := relPath
+	if ghRef.Subpath != "" {
+		fullPath = ghRef.Subpath + "/" + relPath
+	}
+	reqURL := rawBase.String() + "/" + url.PathEscape(ghRef.Owner) + "/" + url.PathEscape(ghRef.Repo) + "/" + url.PathEscape(sha) + "/" + escapeGitHubFilePath(fullPath)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, true, nil
+	}
+	req.Header.Set("User-Agent", "senv")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, true, nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		return nil, true, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, true, nil
+	}
+	if resp.ContentLength > limit {
+		return nil, false, errLimitExceeded(limit, resp.ContentLength, relPath)
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if rerr != nil {
+		return nil, false, fmt.Errorf("read GitHub raw file (%s): %w", relPath, rerr)
+	}
+	if int64(len(body)) > limit {
+		return nil, false, errLimitExceeded(limit, int64(len(body)), relPath)
+	}
+	return body, false, nil
 }
 
 // fetchGitHubSubpathViaTreesAPI 在大型 monorepo 的整仓 tarball 超过 MaxGitHubTarballBytes（64 MiB）时，
 // 改走 GitHub Git Trees + Raw Blobs API 仅按 subpath 精准拉取目标 skill 目录，避免下载 GB 级无关资产。
 func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef, sha string, spec storage.SkillUpstream, opts FetchOptions) ([]byte, error) {
+	files, execModes, err := fetchGitHubSubpathViaTreesAPIWithLimits(ctx, ghRef, sha, spec, opts, BundledFetchLimits)
+	if err != nil {
+		return nil, err
+	}
+	return PackFiles(files, execModes)
+}
+
+func fetchGitHubSubpathViaTreesAPIWithLimits(ctx context.Context, ghRef githubUpstreamRef, sha string, spec storage.SkillUpstream, opts FetchOptions, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	maxTotal := limits.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = MaxUncompressedArchiveBytes
+	}
+	maxSingle := limits.MaxSingleFileBytes
+	if maxSingle <= 0 || maxSingle > maxTotal {
+		maxSingle = maxTotal
+	}
+	maxEntries := limits.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxZipFiles
+	}
+
 	apiBase, err := githubAPIBaseURL(opts)
 	if err != nil {
-		return nil, fmt.Errorf("invalid GitHub API base URL: %w", err)
+		return nil, nil, fmt.Errorf("invalid GitHub API base URL: %w", err)
 	}
 	authHdr, authVal, _, err := resolveGitHubAuth(spec, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	baseClient := opts.HTTPClient
 	if baseClient == nil {
@@ -546,7 +634,7 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 		for i, seg := range segs {
 			tree, err := fetchGitHubTree(ctx, client, apiBase, ghRef, targetTreeSHA, false, spec, authHdr, authVal)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			var found *githubTreeEntry
 			for idx := range tree.Tree {
@@ -556,15 +644,15 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 				}
 			}
 			if found == nil {
-				return nil, fmt.Errorf("github upstream subpath %q not found in %s/%s@%s: %w",
+				return nil, nil, fmt.Errorf("github upstream subpath %q not found in %s/%s@%s: %w",
 					ghRef.Subpath, ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
 			}
 			if found.Mode == "120000" {
 				ancestor := strings.Join(segs[:i+1], "/")
-				return nil, fmt.Errorf("github archive ancestor %q of subpath %q is a symlink: symlinks are not allowed", ancestor, ghRef.Subpath)
+				return nil, nil, fmt.Errorf("github archive ancestor %q of subpath %q is a symlink: symlinks are not allowed", ancestor, ghRef.Subpath)
 			}
 			if found.Type != "tree" {
-				return nil, fmt.Errorf("github archive subpath %q is not a directory (type %q)", strings.Join(segs[:i+1], "/"), found.Type)
+				return nil, nil, fmt.Errorf("github archive subpath %q is not a directory (type %q)", strings.Join(segs[:i+1], "/"), found.Type)
 			}
 			targetTreeSHA = found.SHA
 		}
@@ -573,22 +661,20 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 	// 2. 递归列出目标 skill 子目录并做安全/体积校验
 	subTree, err := fetchGitHubTree(ctx, client, apiBase, ghRef, targetTreeSHA, true, spec, authHdr, authVal)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if subTree.Truncated {
-		return nil, fmt.Errorf("github skill directory %q tree listing was truncated (exceeds GitHub API recursive limit)", ghRef.Subpath)
+		return nil, nil, fmt.Errorf("github skill directory %q tree listing was truncated (exceeds GitHub API recursive limit)", ghRef.Subpath)
 	}
 
-	files := make(map[string][]byte)
-	execModes := make(map[string]bool)
+	type blobItem struct {
+		rel   string
+		entry githubTreeEntry
+	}
 	var (
 		entryCount   int
 		plannedBytes int64
-		totalBytes   int64
-		blobsToFetch []struct {
-			rel   string
-			entry githubTreeEntry
-		}
+		blobsToFetch []blobItem
 	)
 	// 先做完整元数据预检（路径、symlink、数量与总大小），超限时零 blob 下载直接 fail-fast。
 	seenRel := make(map[string]struct{}, len(subTree.Tree))
@@ -598,84 +684,197 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 			continue
 		}
 		if err := validateEntryPath(rel); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if entry.Mode == "120000" {
-			return nil, fmt.Errorf("github archive entry %q is a symlink: only regular files and directories are allowed", rel)
+			return nil, nil, fmt.Errorf("github archive entry %q is a symlink: only regular files and directories are allowed", rel)
 		}
 		switch entry.Type {
 		case "tree":
 			entryCount++
-			if entryCount > MaxZipFiles {
-				return nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, MaxZipFiles)
+			if entryCount > maxEntries {
+				return nil, nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, maxEntries)
 			}
 			continue
 		case "blob":
 			entryCount++
-			if entryCount > MaxZipFiles {
-				return nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, MaxZipFiles)
+			if entryCount > maxEntries {
+				return nil, nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, maxEntries)
 			}
 		default:
-			return nil, fmt.Errorf("github archive entry %q has unsupported type %q (mode %s): only regular files and directories are allowed", rel, entry.Type, entry.Mode)
+			return nil, nil, fmt.Errorf("github archive entry %q has unsupported type %q (mode %s): only regular files and directories are allowed", rel, entry.Type, entry.Mode)
 		}
 		if _, dup := seenRel[rel]; dup {
-			return nil, fmt.Errorf("duplicate archive path %q in GitHub tree", rel)
+			return nil, nil, fmt.Errorf("duplicate archive path %q in GitHub tree", rel)
 		}
 		seenRel[rel] = struct{}{}
+		if entry.Size > maxSingle {
+			return nil, nil, errLimitExceeded(maxSingle, entry.Size, rel)
+		}
 		if entry.Size > 0 {
 			plannedBytes += entry.Size
-			if plannedBytes > MaxUncompressedArchiveBytes {
-				return nil, errUncompressedTooLarge(plannedBytes)
+			if plannedBytes > maxTotal {
+				return nil, nil, errLimitExceeded(maxTotal, plannedBytes, "")
 			}
 		}
-		blobsToFetch = append(blobsToFetch, struct {
-			rel   string
-			entry githubTreeEntry
-		}{rel: rel, entry: entry})
+		blobsToFetch = append(blobsToFetch, blobItem{rel: rel, entry: entry})
+	}
+
+	if len(blobsToFetch) == 0 {
+		if ghRef.Subpath != "" {
+			return nil, nil, fmt.Errorf("github upstream subpath %q not found or empty in %s/%s@%s: %w",
+				ghRef.Subpath, ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
+		}
+		return nil, nil, fmt.Errorf("github upstream repository %s/%s@%s contains no skill files: %w",
+			ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
+	}
+
+	// 公开默认 GitHub 仓库且未配置显式 spec.Auth 时优先走 raw.githubusercontent.com，零 REST API 配额消耗。
+	var (
+		rawBase      *url.URL
+		rawClient    *http.Client
+		usePublicRaw bool
+	)
+	if apiBase.String() == defaultGitHubAPIBase && strings.TrimSpace(spec.Auth) == "" && opts.HTTPClient == nil {
+		if parsedRaw, perr := validateUpstreamHTTPTarget(defaultGitHubRawBase); perr == nil {
+			rawBase = parsedRaw
+			rawClient = newUpstreamHTTPClient(baseClient, rawBase, "")
+			usePublicRaw = true
+		}
+	}
+
+	files := make(map[string][]byte, len(blobsToFetch))
+	execModes := make(map[string]bool)
+	workers := githubBlobConcurrency
+	if len(blobsToFetch) < workers {
+		workers = len(blobsToFetch)
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan blobItem)
+	var (
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		totalBytes int64
+		firstErr   error
+		rawFailed  bool
+	)
+	recordErr := func(e error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = e
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if dlCtx.Err() != nil {
+					return
+				}
+				var (
+					data []byte
+					derr error
+				)
+				mu.Lock()
+				tryRaw := usePublicRaw && !rawFailed
+				mu.Unlock()
+				if tryRaw {
+					rawData, fallback, rerr := fetchGitHubPublicRawFile(dlCtx, rawClient, rawBase, ghRef, sha, item.rel, maxSingle)
+					if rerr != nil {
+						recordErr(rerr)
+						return
+					}
+					if !fallback {
+						data = rawData
+					} else {
+						mu.Lock()
+						rawFailed = true
+						mu.Unlock()
+					}
+				}
+				if data == nil {
+					data, derr = fetchGitHubBlobRaw(dlCtx, client, apiBase, ghRef, item.entry.SHA, item.rel, maxSingle, spec, authHdr, authVal)
+					if derr != nil {
+						recordErr(derr)
+						return
+					}
+				}
+				mu.Lock()
+				totalBytes += int64(len(data))
+				if totalBytes > maxTotal {
+					if firstErr == nil {
+						firstErr = errLimitExceeded(maxTotal, totalBytes, "")
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				files[item.rel] = data
+				if item.entry.Mode == "100755" {
+					execModes[item.rel] = true
+				}
+				mu.Unlock()
+			}
+		}()
 	}
 
 	for _, item := range blobsToFetch {
-		remaining := int64(MaxUncompressedArchiveBytes) - totalBytes
-		if remaining < 0 {
-			return nil, errUncompressedTooLarge(totalBytes + 1)
+		select {
+		case <-dlCtx.Done():
+		case jobs <- item:
 		}
-		data, err := fetchGitHubBlobRaw(ctx, client, apiBase, ghRef, item.entry.SHA, item.rel, remaining, spec, authHdr, authVal)
-		if err != nil {
-			return nil, err
-		}
-		totalBytes += int64(len(data))
-		if totalBytes > MaxUncompressedArchiveBytes {
-			return nil, errUncompressedTooLarge(totalBytes)
-		}
-		files[item.rel] = data
-		if item.entry.Mode == "100755" {
-			execModes[item.rel] = true
+		if dlCtx.Err() != nil {
+			break
 		}
 	}
+	close(jobs)
+	wg.Wait()
 
-	if len(files) == 0 {
-		if ghRef.Subpath != "" {
-			return nil, fmt.Errorf("github upstream subpath %q not found or empty in %s/%s@%s: %w",
-				ghRef.Subpath, ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
-		}
-		return nil, fmt.Errorf("github upstream repository %s/%s@%s contains no skill files: %w",
-			ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	return files, execModes, nil
+}
+
+// extractGitHubSubpathArchive 流式解压 GitHub 整仓 tarball 并打包为确定性 tar.gz（bundled 上限）。
+func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) ([]byte, error) {
+	files, execModes, err := extractGitHubSubpathFiles(tarballBytes, ghRef, BundledFetchLimits)
+	if err != nil {
+		return nil, err
 	}
 	return PackFiles(files, execModes)
 }
 
-// extractGitHubSubpathArchive 流式解压 GitHub 整仓 tarball，剥离唯一顶层目录 <topdir>/ 并按 subpath 过滤：
+// extractGitHubSubpathFiles 流式解压 GitHub 整仓 tarball，剥离唯一顶层目录 <topdir>/ 并按 subpath 过滤：
 //   - 仅读取命中目标 subpath 子树的条目，monorepo 中无关目录的大文件或符号链接不会误伤目标 skill；
 //   - 对目标 subpath 及其祖先目录和子树严格拒绝符号链接/特殊文件/路径穿越；
-//   - 强制单 skill 上限（MaxUncompressedArchiveBytes = 8 MiB、MaxZipFiles = 1024、MaxArchiveBytes = 1 MiB）；
-//   - 忽略目标子树中的 .senv-owned / .skillhub/ / __MACOSX/，保留可执行位后交由 PackFiles 打包校验。
-func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) ([]byte, error) {
+//   - 按 limits 强制体积与条目数上限，忽略 .senv-owned / .skillhub/ / __MACOSX/ 并保留可执行位。
+func extractGitHubSubpathFiles(tarballBytes []byte, ghRef githubUpstreamRef, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
 	if len(tarballBytes) == 0 {
-		return nil, fmt.Errorf("empty GitHub tarball")
+		return nil, nil, fmt.Errorf("empty GitHub tarball")
+	}
+	maxTotal := limits.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = MaxUncompressedArchiveBytes
+	}
+	maxSingle := limits.MaxSingleFileBytes
+	if maxSingle <= 0 || maxSingle > maxTotal {
+		maxSingle = maxTotal
+	}
+	maxEntries := limits.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxZipFiles
 	}
 	gr, err := gzip.NewReader(bytes.NewReader(tarballBytes))
 	if err != nil {
-		return nil, fmt.Errorf("invalid GitHub tarball gzip stream: %w", err)
+		return nil, nil, fmt.Errorf("invalid GitHub tarball gzip stream: %w", err)
 	}
 	defer func() { _ = gr.Close() }()
 
@@ -697,9 +896,9 @@ func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) (
 		}
 		if err != nil {
 			if lr.N <= 0 {
-				return nil, fmt.Errorf("GitHub tarball decompressed stream exceeds %d bytes safety limit", maxGitHubTarballUncompressedBytes)
+				return nil, nil, fmt.Errorf("GitHub tarball decompressed stream exceeds %d bytes safety limit", maxGitHubTarballUncompressedBytes)
 			}
-			return nil, fmt.Errorf("invalid GitHub tarball: %w", err)
+			return nil, nil, fmt.Errorf("invalid GitHub tarball: %w", err)
 		}
 		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
 			continue
@@ -710,23 +909,23 @@ func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) (
 			if hdr.Typeflag == tar.TypeDir {
 				continue
 			}
-			return nil, fmt.Errorf("empty archive path in GitHub tarball")
+			return nil, nil, fmt.Errorf("empty archive path in GitHub tarball")
 		}
 		trimmed := strings.TrimSuffix(rawName, "/")
 		top, repoRel, hasSlash := strings.Cut(trimmed, "/")
 		if top == "" {
-			return nil, fmt.Errorf("invalid GitHub tarball entry %q: empty top-level directory", hdr.Name)
+			return nil, nil, fmt.Errorf("invalid GitHub tarball entry %q: empty top-level directory", hdr.Name)
 		}
 		if topDir == "" {
 			topDir = top
 		} else if top != topDir {
-			return nil, fmt.Errorf("GitHub tarball has multiple top-level directories (%q and %q)", topDir, top)
+			return nil, nil, fmt.Errorf("GitHub tarball has multiple top-level directories (%q and %q)", topDir, top)
 		}
 		if !hasSlash {
 			if hdr.Typeflag == tar.TypeDir {
 				continue
 			}
-			return nil, fmt.Errorf("GitHub tarball root entry %q is not a directory", hdr.Name)
+			return nil, nil, fmt.Errorf("GitHub tarball root entry %q is not a directory", hdr.Name)
 		}
 
 		var rel string
@@ -737,10 +936,10 @@ func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) (
 				if hdr.Typeflag == tar.TypeDir {
 					continue
 				}
-				return nil, fmt.Errorf("github archive subpath %q is not a directory (type %q)", ghRef.Subpath, string(hdr.Typeflag))
+				return nil, nil, fmt.Errorf("github archive subpath %q is not a directory (type %q)", ghRef.Subpath, string(hdr.Typeflag))
 			}
 			if (hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink) && strings.HasPrefix(ghRef.Subpath, repoRel+"/") {
-				return nil, fmt.Errorf("github archive ancestor %q of subpath %q is a symlink: symlinks are not allowed", repoRel, ghRef.Subpath)
+				return nil, nil, fmt.Errorf("github archive ancestor %q of subpath %q is a symlink: symlinks are not allowed", repoRel, ghRef.Subpath)
 			}
 			prefix := ghRef.Subpath + "/"
 			if !strings.HasPrefix(repoRel, prefix) {
@@ -755,40 +954,47 @@ func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) (
 		case tar.TypeDir:
 			isDir = true
 		case tar.TypeSymlink, tar.TypeLink:
-			return nil, fmt.Errorf("github archive entry %q is a symlink: only regular files and directories are allowed", rel)
+			return nil, nil, fmt.Errorf("github archive entry %q is a symlink: only regular files and directories are allowed", rel)
 		default:
-			return nil, fmt.Errorf("github archive entry %q has unsupported type %q: only regular files and directories are allowed", rel, string(hdr.Typeflag))
+			return nil, nil, fmt.Errorf("github archive entry %q has unsupported type %q: only regular files and directories are allowed", rel, string(hdr.Typeflag))
 		}
 
 		if isIgnoredZipPath(rel) {
 			continue
 		}
 		if err := validateEntryPath(rel); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		entryCount++
-		if entryCount > MaxZipFiles {
-			return nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, MaxZipFiles)
+		if entryCount > maxEntries {
+			return nil, nil, fmt.Errorf("github skill directory contains too many entries (%d > %d)", entryCount, maxEntries)
 		}
 		if isDir {
 			continue
 		}
 		if _, dup := files[rel]; dup {
-			return nil, fmt.Errorf("duplicate archive path %q in GitHub tarball", rel)
+			return nil, nil, fmt.Errorf("duplicate archive path %q in GitHub tarball", rel)
 		}
 
-		remaining := int64(MaxUncompressedArchiveBytes) - totalBytes
+		remaining := maxTotal - totalBytes
 		if remaining < 0 {
-			return nil, errUncompressedTooLarge(totalBytes + 1)
+			return nil, nil, errLimitExceeded(maxTotal, totalBytes+1, "")
 		}
-		data, rerr := io.ReadAll(io.LimitReader(tr, remaining+1))
+		readLimit := remaining
+		if readLimit > maxSingle {
+			readLimit = maxSingle
+		}
+		data, rerr := io.ReadAll(io.LimitReader(tr, readLimit+1))
 		if rerr != nil {
-			return nil, fmt.Errorf("read GitHub archive entry %q: %w", rel, rerr)
+			return nil, nil, fmt.Errorf("read GitHub archive entry %q: %w", rel, rerr)
+		}
+		if int64(len(data)) > maxSingle {
+			return nil, nil, errLimitExceeded(maxSingle, int64(len(data)), rel)
 		}
 		totalBytes += int64(len(data))
-		if totalBytes > MaxUncompressedArchiveBytes {
-			return nil, errUncompressedTooLarge(totalBytes)
+		if totalBytes > maxTotal {
+			return nil, nil, errLimitExceeded(maxTotal, totalBytes, "")
 		}
 		files[rel] = data
 		if fs.FileMode(hdr.Mode).Perm()&0o111 != 0 {
@@ -797,18 +1003,18 @@ func extractGitHubSubpathArchive(tarballBytes []byte, ghRef githubUpstreamRef) (
 	}
 
 	if lr.N <= 0 {
-		return nil, fmt.Errorf("GitHub tarball decompressed stream exceeds %d bytes safety limit", maxGitHubTarballUncompressedBytes)
+		return nil, nil, fmt.Errorf("GitHub tarball decompressed stream exceeds %d bytes safety limit", maxGitHubTarballUncompressedBytes)
 	}
 	if err := gr.Close(); err != nil {
-		return nil, fmt.Errorf("invalid GitHub tarball gzip stream: %w", err)
+		return nil, nil, fmt.Errorf("invalid GitHub tarball gzip stream: %w", err)
 	}
 	if len(files) == 0 {
 		if ghRef.Subpath != "" {
-			return nil, fmt.Errorf("github upstream subpath %q not found or empty in %s/%s@%s: %w",
+			return nil, nil, fmt.Errorf("github upstream subpath %q not found or empty in %s/%s@%s: %w",
 				ghRef.Subpath, ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
 		}
-		return nil, fmt.Errorf("github upstream repository %s/%s@%s contains no skill files: %w",
+		return nil, nil, fmt.Errorf("github upstream repository %s/%s@%s contains no skill files: %w",
 			ghRef.Owner, ghRef.Repo, ghRef.Ref, ErrUpstreamMissing)
 	}
-	return PackFiles(files, execModes)
+	return files, execModes, nil
 }

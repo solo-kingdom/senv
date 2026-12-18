@@ -1,10 +1,14 @@
 package skill
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 )
@@ -39,18 +43,41 @@ func isIgnoredZipPath(name string) bool {
 //   - 若根下不存在 SKILL.md 但全部文件位于唯一顶层目录 <dir>/ 且存在 <dir>/SKILL.md，自动剥离该单一外层目录；
 //   - 保留可执行位，最终交给 PackFiles 执行确定性打包与 Inspect 白名单校验。
 func PackZipBytes(zipData []byte) ([]byte, error) {
-	if len(zipData) == 0 {
-		return nil, fmt.Errorf("empty zip archive")
+	files, execModes, err := extractZipFilesWithLimits(zipData, BundledFetchLimits)
+	if err != nil {
+		return nil, err
 	}
-	if len(zipData) > MaxUncompressedArchiveBytes {
-		return nil, errUncompressedTooLarge(int64(len(zipData)))
+	return PackFiles(files, execModes)
+}
+
+func extractZipFilesWithLimits(zipData []byte, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
+	if len(zipData) == 0 {
+		return nil, nil, fmt.Errorf("empty zip archive")
+	}
+	maxTotal := limits.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = MaxUncompressedArchiveBytes
+	}
+	maxSingle := limits.MaxSingleFileBytes
+	if maxSingle <= 0 || maxSingle > maxTotal {
+		maxSingle = maxTotal
+	}
+	maxEntries := limits.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxZipFiles
+	}
+	if int64(len(zipData)) > maxTotal {
+		if maxTotal == MaxUncompressedArchiveBytes {
+			return nil, nil, errUncompressedTooLarge(int64(len(zipData)))
+		}
+		return nil, nil, fmt.Errorf("zip archive exceeds size limit (%d > %d bytes)", len(zipData), maxTotal)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
-		return nil, fmt.Errorf("invalid zip archive: %w", err)
+		return nil, nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
-	if len(zr.File) > MaxZipFiles {
-		return nil, fmt.Errorf("zip archive contains too many entries (%d > %d)", len(zr.File), MaxZipFiles)
+	if len(zr.File) > maxEntries {
+		return nil, nil, fmt.Errorf("zip archive contains too many entries (%d > %d)", len(zr.File), maxEntries)
 	}
 
 	files := make(map[string][]byte)
@@ -60,15 +87,15 @@ func PackZipBytes(zipData []byte) ([]byte, error) {
 	for _, f := range zr.File {
 		mode := f.Mode()
 		if mode&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("zip entry %q is a symlink: only regular files and directories are allowed", f.Name)
+			return nil, nil, fmt.Errorf("zip entry %q is a symlink: only regular files and directories are allowed", f.Name)
 		}
 		if mode&(os.ModeDevice|os.ModeCharDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
-			return nil, fmt.Errorf("zip entry %q has unsupported special file mode %s", f.Name, mode.Type())
+			return nil, nil, fmt.Errorf("zip entry %q has unsupported special file mode %s", f.Name, mode.Type())
 		}
 
 		rawName := f.Name
 		if strings.ContainsAny(rawName, "\\:") {
-			return nil, fmt.Errorf("archive path %q contains a forbidden character", rawName)
+			return nil, nil, fmt.Errorf("archive path %q contains a forbidden character", rawName)
 		}
 		isDir := strings.HasSuffix(rawName, "/") || f.FileInfo().IsDir()
 		clean := strings.TrimPrefix(rawName, "./")
@@ -79,41 +106,57 @@ func PackZipBytes(zipData []byte) ([]byte, error) {
 			if isDir {
 				continue
 			}
-			return nil, fmt.Errorf("empty archive path in zip")
+			return nil, nil, fmt.Errorf("empty archive path in zip")
 		}
 		if isIgnoredZipPath(clean) {
 			continue
 		}
 		if err := validateEntryPath(clean); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if isDir {
 			continue
 		}
 		if _, dup := files[clean]; dup {
-			return nil, fmt.Errorf("duplicate archive path %q in zip", clean)
+			return nil, nil, fmt.Errorf("duplicate archive path %q in zip", clean)
 		}
 
 		rc, err := f.Open()
 		if err != nil {
-			return nil, fmt.Errorf("open zip entry %q: %w", clean, err)
+			return nil, nil, fmt.Errorf("open zip entry %q: %w", clean, err)
 		}
-		remaining := int64(MaxUncompressedArchiveBytes) - totalBytes
+		remaining := maxTotal - totalBytes
 		if remaining < 0 {
 			_ = rc.Close()
-			return nil, errUncompressedTooLarge(totalBytes + 1)
+			if maxTotal == MaxUncompressedArchiveBytes {
+				return nil, nil, errUncompressedTooLarge(totalBytes + 1)
+			}
+			return nil, nil, fmt.Errorf("zip archive exceeds total size limit (%d > %d bytes)", totalBytes+1, maxTotal)
 		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, remaining+1))
+		readLimit := remaining
+		if readLimit > maxSingle {
+			readLimit = maxSingle
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, readLimit+1))
 		closeErr := rc.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("read zip entry %q: %w", clean, readErr)
+			return nil, nil, fmt.Errorf("read zip entry %q: %w", clean, readErr)
 		}
 		if closeErr != nil {
-			return nil, fmt.Errorf("close zip entry %q: %w", clean, closeErr)
+			return nil, nil, fmt.Errorf("close zip entry %q: %w", clean, closeErr)
+		}
+		if int64(len(data)) > maxSingle {
+			if maxTotal == MaxUncompressedArchiveBytes {
+				return nil, nil, errUncompressedTooLarge(int64(len(data)))
+			}
+			return nil, nil, fmt.Errorf("zip entry %q exceeds single-file limit (%d > %d bytes)", clean, len(data), maxSingle)
 		}
 		totalBytes += int64(len(data))
-		if totalBytes > MaxUncompressedArchiveBytes {
-			return nil, errUncompressedTooLarge(totalBytes)
+		if totalBytes > maxTotal {
+			if maxTotal == MaxUncompressedArchiveBytes {
+				return nil, nil, errUncompressedTooLarge(totalBytes)
+			}
+			return nil, nil, fmt.Errorf("zip archive exceeds total size limit (%d > %d bytes)", totalBytes, maxTotal)
 		}
 		files[clean] = data
 		if mode.Perm()&0o111 != 0 {
@@ -122,11 +165,11 @@ func PackZipBytes(zipData []byte) ([]byte, error) {
 	}
 
 	if len(files) == 0 {
-		return nil, fmt.Errorf("zip archive contains no skill files")
+		return nil, nil, fmt.Errorf("zip archive contains no skill files")
 	}
 
 	files, execModes = unwrapSingleZipRootDir(files, execModes)
-	return PackFiles(files, execModes)
+	return files, execModes, nil
 }
 
 // unwrapSingleZipRootDir 在 zip 根下不存在 SKILL.md、但所有文件均共享唯一顶层目录 <top>/
@@ -168,4 +211,113 @@ func unwrapSingleZipRootDir(files map[string][]byte, execModes map[string]bool) 
 		}
 	}
 	return outFiles, outExec
+}
+
+func extractGzipTarFilesWithLimits(gzipData []byte, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
+	maxTotal := limits.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = MaxUncompressedArchiveBytes
+	}
+	maxSingle := limits.MaxSingleFileBytes
+	if maxSingle <= 0 || maxSingle > maxTotal {
+		maxSingle = maxTotal
+	}
+	maxEntries := limits.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxZipFiles
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzipData))
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid gzip tar archive: %w", err)
+	}
+	defer func() { _ = gr.Close() }()
+
+	lr := &io.LimitedReader{R: gr, N: maxTotal*2 + 1}
+	tr := tar.NewReader(lr)
+
+	files := make(map[string][]byte)
+	execModes := make(map[string]bool)
+	var (
+		entryCount int
+		totalBytes int64
+	)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid tar archive: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
+			continue
+		}
+		isDir := false
+		switch hdr.Typeflag {
+		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeDir:
+			isDir = true
+		case tar.TypeSymlink, tar.TypeLink:
+			return nil, nil, fmt.Errorf("tar entry %q is a symlink: only regular files and directories are allowed", hdr.Name)
+		default:
+			return nil, nil, fmt.Errorf("tar entry %q has unsupported type %q", hdr.Name, string(hdr.Typeflag))
+		}
+		clean := strings.TrimPrefix(hdr.Name, "./")
+		if isDir {
+			clean = strings.TrimSuffix(clean, "/")
+		}
+		if clean == "" || clean == "." {
+			if isDir {
+				continue
+			}
+			return nil, nil, fmt.Errorf("empty archive path in tar")
+		}
+		if isIgnoredZipPath(clean) {
+			continue
+		}
+		if err := validateEntryPath(clean); err != nil {
+			return nil, nil, err
+		}
+		entryCount++
+		if entryCount > maxEntries {
+			return nil, nil, fmt.Errorf("tar archive contains too many entries (%d > %d)", entryCount, maxEntries)
+		}
+		if isDir {
+			continue
+		}
+		if _, dup := files[clean]; dup {
+			return nil, nil, fmt.Errorf("duplicate archive path %q in tar", clean)
+		}
+		remaining := maxTotal - totalBytes
+		if remaining < 0 {
+			return nil, nil, errLimitExceeded(maxTotal, totalBytes+1, "")
+		}
+		readLimit := remaining
+		if readLimit > maxSingle {
+			readLimit = maxSingle
+		}
+		data, rerr := io.ReadAll(io.LimitReader(tr, readLimit+1))
+		if rerr != nil {
+			return nil, nil, fmt.Errorf("read tar entry %q: %w", clean, rerr)
+		}
+		if int64(len(data)) > maxSingle {
+			return nil, nil, errLimitExceeded(maxSingle, int64(len(data)), clean)
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > maxTotal {
+			return nil, nil, errLimitExceeded(maxTotal, totalBytes, "")
+		}
+		files[clean] = data
+		if fs.FileMode(hdr.Mode).Perm()&0o111 != 0 {
+			execModes[clean] = true
+		}
+	}
+	if err := gr.Close(); err != nil {
+		return nil, nil, fmt.Errorf("invalid gzip tar archive: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, nil, fmt.Errorf("tar archive contains no skill files")
+	}
+	files, execModes = unwrapSingleZipRootDir(files, execModes)
+	return files, execModes, nil
 }

@@ -241,21 +241,27 @@ func RenderSkillIndexDiff(localBlob, remoteBlob []byte) string {
 		ls, hasL := local.Skills[id]
 		rs, hasR := remote.Skills[id]
 		if !hasL {
-			fmt.Fprintf(&b, "    %s: remote added (group=%s, version=%s)\n", id, rs.NormalizedGroup(), versionOrDash(rs.CurrentVersion))
+			fmt.Fprintf(&b, "    %s: remote added (group=%s, mode=%s, version=%s)\n", id, rs.NormalizedGroup(), rs.NormalizedStorageMode(), skillDiffVersionLabel(rs))
 			continue
 		}
 		if !hasR {
-			fmt.Fprintf(&b, "    %s: local only (group=%s, version=%s)\n", id, ls.NormalizedGroup(), versionOrDash(ls.CurrentVersion))
+			fmt.Fprintf(&b, "    %s: local only (group=%s, mode=%s, version=%s)\n", id, ls.NormalizedGroup(), ls.NormalizedStorageMode(), skillDiffVersionLabel(ls))
 			continue
 		}
 		if ls.NormalizedGroup() != rs.NormalizedGroup() {
 			fmt.Fprintf(&b, "    %s group: local=%s remote=%s\n", id, ls.NormalizedGroup(), rs.NormalizedGroup())
+		}
+		if ls.NormalizedStorageMode() != rs.NormalizedStorageMode() {
+			fmt.Fprintf(&b, "    %s storage_mode: local=%s remote=%s\n", id, ls.NormalizedStorageMode(), rs.NormalizedStorageMode())
 		}
 		if ls.CurrentVersion != rs.CurrentVersion {
 			fmt.Fprintf(&b, "    %s current_version: local=%s remote=%s\n", id, versionOrDash(ls.CurrentVersion), versionOrDash(rs.CurrentVersion))
 		}
 		if ls.Description != rs.Description {
 			fmt.Fprintf(&b, "    %s description changed\n", id)
+		}
+		if !skillUpstreamsEqual(ls.EffectiveUpstreams(), rs.EffectiveUpstreams()) {
+			fmt.Fprintf(&b, "    %s upstreams: local=%s remote=%s\n", id, formatSkillUpstreamSummary(ls.EffectiveUpstreams()), formatSkillUpstreamSummary(rs.EffectiveUpstreams()))
 		}
 		// 检查同版本号内容哈希碰撞
 		for _, lv := range ls.Versions {
@@ -379,4 +385,54 @@ func simpleLineDiff(localText, remoteText string, maxLines int) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func skillDiffVersionLabel(e storage.SkillEntry) string {
+	if e.IsExternal() {
+		if u, ok := e.ExternalUpstream(); ok {
+			if u.LastSyncedVersion != "" {
+				return u.LastSyncedVersion
+			}
+			if u.LastSyncedFingerprint != "" {
+				return shortDigest(u.LastSyncedFingerprint)
+			}
+			if u.LastSyncedSHA256 != "" {
+				return shortDigest(u.LastSyncedSHA256)
+			}
+		}
+		return "external"
+	}
+	return versionOrDash(e.CurrentVersion)
+}
+
+func skillUpstreamsEqual(a, b []storage.SkillUpstream) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func formatSkillUpstreamSummary(ups []storage.SkillUpstream) string {
+	if len(ups) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ups))
+	for _, u := range ups {
+		s := u.Source
+		if u.LastSyncedFingerprint != "" {
+			s += "@" + shortDigest(u.LastSyncedFingerprint)
+		} else if u.LastSyncedVersion != "" {
+			s += "@" + u.LastSyncedVersion
+		}
+		if u.LastSyncedSHA256 != "" {
+			s += "#" + shortDigest(u.LastSyncedSHA256)
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, ",")
 }

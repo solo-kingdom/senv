@@ -62,6 +62,11 @@ const (
 	// SkillTargetAgents / SkillTargetClaude 是 skill 安装目标根简称。
 	SkillTargetAgents = "agents"
 	SkillTargetClaude = "claude"
+
+	// SkillStorageBundled / SkillStorageExternal 是 skill 内容承载模式枚举。
+	// 空值向后兼容等价于 SkillStorageBundled。
+	SkillStorageBundled  = "bundled"
+	SkillStorageExternal = "external"
 )
 
 var (
@@ -132,11 +137,39 @@ type SkillEntry struct {
 	ExtraInfo      string          `json:"extra_info,omitempty"`      // apply 时追加到 SKILL.md 末尾的实例扩展信息（Markdown，勿放明文密钥）
 	Upstream       string          `json:"upstream,omitempty"`        // 历史单值字段（只读兼容反序列化；normalizeSkillIndex 会迁移至 Upstreams 并清空）
 	Upstreams      []SkillUpstream `json:"upstreams,omitempty"`       // 统一 (name, source, mount) 上游列表（按 Name 字典序规范存储）
-	CurrentVersion string          `json:"current_version,omitempty"` // 当前活跃版本号（存量未版本化条目为空）
-	Versions       []SkillVersion  `json:"versions,omitempty"`        // 按创建时间升序记录的版本快照
-	EncryptedFile  string          `json:"encrypted_file"`            // 相对数据目录：skills/<group>/<id>.enc
+	CurrentVersion string          `json:"current_version,omitempty"` // 当前活跃版本号（存量未版本化条目为空；external 必须为空）
+	Versions       []SkillVersion  `json:"versions,omitempty"`        // 按创建时间升序记录的版本快照（external 必须为空）
+	StorageMode    string          `json:"storage_mode,omitempty"`    // "" / "bundled"（默认密文托管）或 "external"（远端指针，不写 .enc）
+	ExternalFiles  int             `json:"external_files,omitempty"`  // external 模式下的普通文件数（用于无缓存列表/详情展示）
+	ExternalSize   int64           `json:"external_size,omitempty"`   // external 模式下的内容总字节数（用于无缓存列表/详情展示）
+	EncryptedFile  string          `json:"encrypted_file,omitempty"`  // 相对数据目录：skills/<group>/<id>.enc（external 必须为空）
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// NormalizedStorageMode 返回规范化的存储模式（空值回落 bundled）。
+func (e SkillEntry) NormalizedStorageMode() string {
+	if strings.EqualFold(strings.TrimSpace(e.StorageMode), SkillStorageExternal) {
+		return SkillStorageExternal
+	}
+	return SkillStorageBundled
+}
+
+// IsExternal 报告该条目是否为 external 指针模式（不写 .enc 到 vault）。
+func (e SkillEntry) IsExternal() bool {
+	return e.NormalizedStorageMode() == SkillStorageExternal
+}
+
+// ExternalUpstream 返回 external 条目的唯一上游；非 external 或缺失时返回 false。
+func (e SkillEntry) ExternalUpstream() (SkillUpstream, bool) {
+	if !e.IsExternal() {
+		return SkillUpstream{}, false
+	}
+	ups := e.EffectiveUpstreams()
+	if len(ups) != 1 {
+		return SkillUpstream{}, false
+	}
+	return ups[0], true
 }
 
 // EffectiveUpstreams 返回该条目的规范上游列表（兼容内存中仍只填了旧 Upstream 字段的场景）。
@@ -559,6 +592,31 @@ func ValidateSkillExtraInfo(raw string) (string, error) {
 		return "", fmt.Errorf("skill extra_info is %d bytes, exceeds the %d byte (32 KiB) limit", len(trimmed), MaxSkillExtraBytes)
 	}
 	return trimmed, nil
+}
+
+// ValidateSkillStorageMode 校验 skill 存储模式。
+// 空串与 "bundled" 统一归一化为 ""（与存量 JSON 序列化零差异）；"external" 返回 "external"。
+func ValidateSkillStorageMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", SkillStorageBundled:
+		return "", nil
+	case SkillStorageExternal:
+		return SkillStorageExternal, nil
+	default:
+		return "", fmt.Errorf("invalid skill storage_mode %q: must be bundled or external", raw)
+	}
+}
+
+// IsRemoteSkillUpstream 报告已校验的上游地址是否为跨机可达的远端源
+// （github://、skillhub(+http/+https)://、http(s)://），排除本机路径。
+func IsRemoteSkillUpstream(source string) bool {
+	lower := strings.ToLower(strings.TrimSpace(source))
+	return strings.HasPrefix(lower, "github://") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "skillhub://") ||
+		strings.HasPrefix(lower, "skillhub+https://") ||
+		strings.HasPrefix(lower, "skillhub+http://")
 }
 
 // ValidateSkillUpstream 校验并归一 skill 上游源地址（空值表示未绑定）。
@@ -1253,15 +1311,52 @@ func normalizeSkillIndex(index *SkillIndex) (*SkillIndex, error) {
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", mapID, err)
 		}
-		if err := normalizeSkillVersions(mapID, &entry); err != nil {
-			return nil, err
+		storageMode, err := ValidateSkillStorageMode(entry.StorageMode)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: %w", mapID, err)
 		}
-		canonical := SkillEncryptedFile(group, mapID)
-		if entry.EncryptedFile == "" {
-			entry.EncryptedFile = canonical
-		} else if entry.EncryptedFile != canonical {
-			return nil, fmt.Errorf("skill index encrypted file mismatch for %q: got %q, want %q", mapID, entry.EncryptedFile, canonical)
+		if storageMode == SkillStorageExternal {
+			if entry.EncryptedFile != "" {
+				return nil, fmt.Errorf("skill %q: external skill must not set encrypted_file (%q)", mapID, entry.EncryptedFile)
+			}
+			if entry.CurrentVersion != "" || len(entry.Versions) > 0 {
+				return nil, fmt.Errorf("skill %q: external skill must not have archive versions", mapID)
+			}
+			if len(upstreams) != 1 || !upstreams[0].IsRoot() {
+				return nil, fmt.Errorf("skill %q: external skill requires exactly one root upstream (mount %q)", mapID, SkillUpstreamRootMount)
+			}
+			if !IsRemoteSkillUpstream(upstreams[0].Source) {
+				return nil, fmt.Errorf("skill %q: external skill upstream %q must be a remote source (github://, skillhub://, or http(s)://)", mapID, upstreams[0].Source)
+			}
+			if !isLowerHex64(upstreams[0].LastSyncedSHA256) {
+				return nil, fmt.Errorf("skill %q: external skill requires a pinned 64-char hex last_synced_sha256", mapID)
+			}
+			if _, _, _, _, isGH, ghErr := ParseGitHubSkillUpstream(upstreams[0].Source); isGH && ghErr == nil {
+				if !isHex40(upstreams[0].LastSyncedFingerprint) {
+					return nil, fmt.Errorf("skill %q: external GitHub skill requires a 40-char hex commit SHA in last_synced_fingerprint", mapID)
+				}
+			}
+			if entry.ExternalFiles < 1 {
+				return nil, fmt.Errorf("skill %q: external skill requires external_files >= 1 (got %d)", mapID, entry.ExternalFiles)
+			}
+			if entry.ExternalSize < 0 {
+				return nil, fmt.Errorf("skill %q: external skill external_size must be >= 0 (got %d)", mapID, entry.ExternalSize)
+			}
+		} else {
+			if entry.ExternalFiles != 0 || entry.ExternalSize != 0 {
+				return nil, fmt.Errorf("skill %q: bundled skill must not set external_files or external_size", mapID)
+			}
+			if err := normalizeSkillVersions(mapID, &entry); err != nil {
+				return nil, err
+			}
+			canonical := SkillEncryptedFile(group, mapID)
+			if entry.EncryptedFile == "" {
+				entry.EncryptedFile = canonical
+			} else if entry.EncryptedFile != canonical {
+				return nil, fmt.Errorf("skill index encrypted file mismatch for %q: got %q, want %q", mapID, entry.EncryptedFile, canonical)
+			}
 		}
+		entry.StorageMode = storageMode
 		entry.Group = group
 		entry.InstallScope = scope
 		entry.InstallPath = installPath
@@ -1317,6 +1412,19 @@ func isLowerHex64(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
 			return false
 		}
 	}

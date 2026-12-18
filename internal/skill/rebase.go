@@ -41,6 +41,9 @@ func (m *Manager) RebaseVersion(id string, remoteEntry storage.SkillEntry, colli
 		if !ok {
 			return fmt.Errorf("skill %q not found in local index", id)
 		}
+		if localEntry.IsExternal() {
+			return fmt.Errorf("skill %q uses external pointer mode and has no archive versions to rebase", id)
+		}
 		if localEntry.CurrentVersion != collisionVer {
 			return fmt.Errorf("local current version of %q is %q, expected %q", id, localEntry.CurrentVersion, collisionVer)
 		}

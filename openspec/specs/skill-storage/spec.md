@@ -23,7 +23,10 @@ TBD - created by archiving change senv-skills-config-core. Update Purpose after 
 
 ### Requirement: skill 存储布局与大小
 
-skill 正文 SHALL 存为 `skills/<group>/<id>.enc`（ustar tar 明文经 vault 密钥加密），索引 SHALL 存为数据目录顶层明文 `skill_index.json`。tar 明文 MUST NOT 超过 1 MiB，超限错误 MUST 点名上限。skill id MUST 在 vault 内全局唯一（跨 group 不可重名）。
+skill 支持两种存储模式：`bundled`（默认，向后兼容空值）与 `external`（外部指针，ADR-0045）。
+- `bundled` 模式：正文 SHALL 存为 `skills/<group>/<id>.enc`（确定性 ustar `tar.gz` 经 vault 密钥加密），tar.gz 压缩明文 MUST NOT 超过 1 MiB、解压 tar MUST NOT 超过 8 MiB，超限错误 MUST 点名上限。
+- `external` 模式：仅允许单根远端上游（`mount == "."`，`github://` / `skillhub://` / `http(s)://`，拒绝本地路径），MUST NOT 写入 `.enc` 密文（`encrypted_file`、`current_version`、`versions` 必须为空），索引 MUST 锁定 `last_synced_sha256`（GitHub 同时锁定 40 位 commit SHA）并记录 `external_files` / `external_size`；本地缓存与物化上限为 128 MiB 总内容 / 32 MiB 单文件 / 8192 条目。
+- skill id MUST 在 vault 内全局唯一（跨 group 不可重名），索引 SHALL 存为数据目录顶层 `skill_index.json`（v2 下加密）。
 
 #### Scenario: 明文超限
 - **WHEN** 保存超过 1 MiB 的 skill 归档

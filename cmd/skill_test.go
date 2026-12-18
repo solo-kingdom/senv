@@ -41,12 +41,13 @@ func resetSkillFlags(t *testing.T) {
 		skillAddScope, skillAddInstallPath, skillAddTargets = "", "", nil
 		skillAddExtra, skillAddExtraFile = "", ""
 		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount, skillAddUpstreamAuth, skillAddUpstreamAuthHeader = "", "", "", "", ""
-		skillAddVersion, skillAddNote = "", ""
+		skillAddVersion, skillAddNote, skillAddMode = "", "", ""
 		skillEditGroup, skillEditAddGroups, skillEditRemoveGroups = "", nil, nil
 		skillEditDescription, skillEditDefault = "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
 		skillEditExtra, skillEditExtraFile = "", ""
 		skillEditUpstream, skillEditUpstreamMount, skillEditUpstreamAuth, skillEditUpstreamAuthHeader = "", "", "", ""
+		skillEditMode, skillEditForce = "", false
 		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON, skillListTerminalWidth = nil, false, "", false, 0
 		skillVersionListJSON = false
 		skillGrpListJSON, skillGrpShowJSON = false, false

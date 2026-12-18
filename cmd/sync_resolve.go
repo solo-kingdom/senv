@@ -255,6 +255,10 @@ func validateSkillIndexConsistency(
 	}
 
 	for id, entry := range idx.Skills {
+		// external 指针模式条目不在 vault 存储 .enc，删除旧 .enc（如 bundled -> external 切换）不属于断链。
+		if entry.IsExternal() {
+			continue
+		}
 		grp := entry.NormalizedGroup()
 		checkKey := func(key string) error {
 			mapID := provider.KindSkill + "\x00" + grp + "\x00" + key

@@ -51,6 +51,7 @@ var (
 	skillAddUpstreamAuthHeader string
 	skillAddVersion            string
 	skillAddNote               string
+	skillAddMode               string
 
 	skillEditGroup              string
 	skillEditAddGroups          []string
@@ -66,6 +67,8 @@ var (
 	skillEditUpstreamMount      string
 	skillEditUpstreamAuth       string
 	skillEditUpstreamAuthHeader string
+	skillEditMode               string
+	skillEditForce              bool
 
 	skillListGroups        []string
 	skillListDefaultOnly   bool
@@ -184,11 +187,14 @@ SKILL.md must sit directly inside --source and its frontmatter 'name' must equal
 file at the root is skipped.
 
 Provide --upstream alone to fetch and bind an upstream source (local ~/... or
-absolute directory/file path, or http(s)://.../skill.md) in one step, or pass both
---source and --upstream to pack locally while recording the upstream binding.
+absolute directory/file path, github://owner/repo[/path][@ref], http(s)://, or
+skillhub://) in one step, or pass both --source and --upstream to pack locally
+while recording the upstream binding.
 By default an upstream is mounted as a reference skill under references/<name>;
 pass --mount . for a single root-replacing upstream (mutually exclusive with
-multiple upstreams). Use 'senv skill upstream add' to bind multiple upstreams.
+multiple upstreams). Use --mode external with a remote upstream to store only a
+pinned upstream pointer in the index (no .enc in vault; default mount is '.').
+Use 'senv skill upstream add' to bind multiple upstreams.
 
 Use --force to replace an existing skill's archive; omitted metadata flags
 (group, description, install policy, extra_info, upstreams) are preserved.`,
@@ -249,6 +255,7 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			Fetch:              skillUpstreamFetchOpts,
 			Version:            skillAddVersion,
 			Note:               skillAddNote,
+			StorageMode:        skillAddMode,
 			Force:              skillForce,
 		})
 		if err != nil {
@@ -262,7 +269,12 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			verSuffix = "@" + entry.CurrentVersion
 		}
 		auditOp(session.AuditOpSkill, target, true, "add")
-		fmt.Printf("✓ Added skill %s%s [%s]\n", entry.ID, verSuffix, entry.NormalizedGroup())
+		if entry.IsExternal() {
+			fmt.Printf("✓ Added external skill %s [%s] (%d files, %d bytes; not stored in vault)\n",
+				entry.ID, entry.NormalizedGroup(), entry.ExternalFiles, entry.ExternalSize)
+		} else {
+			fmt.Printf("✓ Added skill %s%s [%s]\n", entry.ID, verSuffix, entry.NormalizedGroup())
+		}
 		return nil
 	},
 }
@@ -366,8 +378,15 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 			}
 			changed++
 		}
+		if cmd.Flags().Changed("mode") {
+			opts.StorageModeSet = true
+			opts.StorageMode = skillEditMode
+			changed++
+		}
+		opts.Force = skillEditForce
+		opts.Fetch = newBatchSkillFetchOptions()
 		if changed == 0 {
-			return fmt.Errorf("specify at least one field to edit (--group, --add-group, --remove-group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream, --upstream-auth, --upstream-auth-header)")
+			return fmt.Errorf("specify at least one field to edit (--group, --add-group, --remove-group, --description, --default-install, --scope, --install-path, --target, --extra, --extra-file, --upstream, --upstream-auth, --upstream-auth-header, --mode)")
 		}
 		mgr, err := getSkillManager()
 		if err != nil {
@@ -379,7 +398,11 @@ Pass 'inherit' (or empty string) to reset a policy field back to group inheritan
 			return err
 		}
 		auditOp(session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "edit")
-		fmt.Printf("✓ Updated skill %s [%s]\n", entry.ID, entry.NormalizedGroup())
+		if opts.StorageModeSet {
+			fmt.Printf("✓ Updated skill %s [%s] (mode: %s)\n", entry.ID, entry.NormalizedGroup(), entry.NormalizedStorageMode())
+		} else {
+			fmt.Printf("✓ Updated skill %s [%s]\n", entry.ID, entry.NormalizedGroup())
+		}
 		return nil
 	},
 }
@@ -505,6 +528,21 @@ func formatSkillUpstreamCell(entry storage.SkillEntry) string {
 	return truncateDisplayWidth(fmt.Sprintf("%d: %s", len(ups), strings.Join(names, ", ")), maxSkillUpstreamWidth)
 }
 
+func formatExternalVerCell(entry storage.SkillEntry) string {
+	if up, ok := entry.ExternalUpstream(); ok {
+		if up.LastSyncedVersion != "" {
+			return "ext:" + up.LastSyncedVersion
+		}
+		if len(up.LastSyncedFingerprint) >= 7 {
+			return "ext:" + up.LastSyncedFingerprint[:7]
+		}
+		if len(up.LastSyncedSHA256) >= 7 {
+			return "ext:" + up.LastSyncedSHA256[:7]
+		}
+	}
+	return "ext"
+}
+
 func formatSkillUpdatedCell(entry storage.SkillEntry) string {
 	if entry.UpdatedAt.IsZero() {
 		return "-"
@@ -561,7 +599,9 @@ func renderSkillListTable(out io.Writer, sections []skillListSection, showGroupC
 		rows := make([]renderedRow, 0, len(sec.items))
 		for _, it := range sec.items {
 			ver := it.Entry.CurrentVersion
-			if ver == "" {
+			if it.Entry.IsExternal() {
+				ver = formatExternalVerCell(it.Entry)
+			} else if ver == "" {
 				ver = "-"
 			}
 			cells := make([]string, 0, len(headers))
@@ -755,7 +795,7 @@ var skillShowCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		detail, err := mgr.ShowVersion(id, reqVer)
+		detail, err := mgr.ShowVersionWithFetchOptions(id, reqVer, skillUpstreamFetchOpts)
 		if err != nil {
 			return err
 		}
@@ -763,6 +803,7 @@ var skillShowCmd = &cobra.Command{
 		p := detail.Policy
 		fmt.Printf("ID: %s\n", e.ID)
 		fmt.Printf("Group: %s\n", e.NormalizedGroup())
+		fmt.Printf("Storage Mode: %s\n", e.NormalizedStorageMode())
 		if len(detail.ExtraGroups) > 0 {
 			fmt.Printf("Extra Groups: %s\n", strings.Join(detail.ExtraGroups, ", "))
 		}
@@ -819,10 +860,31 @@ var skillShowCmd = &cobra.Command{
 				fmt.Println(line)
 			}
 		}
-		if detail.Compressed {
-			fmt.Printf("Archive: %d bytes (gzip, %d bytes uncompressed)\n", detail.ArchiveSize, detail.UncompressedSize)
+		if e.IsExternal() {
+			if up, ok := e.ExternalUpstream(); ok {
+				if up.LastSyncedFingerprint != "" {
+					fmt.Printf("Pinned Fingerprint: %s\n", up.LastSyncedFingerprint)
+				}
+				fmt.Printf("Pinned SHA-256: %s\n", up.LastSyncedSHA256)
+			}
+			fmt.Printf("Content: %d files, %d bytes (external pointer; not stored in vault)\n", e.ExternalFiles, e.ExternalSize)
+			cacheState := "miss"
+			if detail.Cached {
+				cacheState = "hit"
+			}
+			if detail.CacheDir != "" {
+				fmt.Printf("Local Cache: %s (%s)\n", detail.CacheDir, cacheState)
+			}
+			if !detail.Cached {
+				fmt.Println("Files: (not cached locally; run 'senv skill apply' to fetch)")
+				return nil
+			}
 		} else {
-			fmt.Printf("Archive: %d bytes\n", detail.ArchiveSize)
+			if detail.Compressed {
+				fmt.Printf("Archive: %d bytes (gzip, %d bytes uncompressed)\n", detail.ArchiveSize, detail.UncompressedSize)
+			} else {
+				fmt.Printf("Archive: %d bytes\n", detail.ArchiveSize)
+			}
 		}
 		fmt.Println("Files:")
 		for _, f := range detail.Entries {
@@ -897,6 +959,10 @@ var skillVersionListCmd = &cobra.Command{
 			return enc.Encode(payload)
 		}
 		if len(versions) == 0 {
+			if e, gerr := mgr.Get(id); gerr == nil && e.IsExternal() {
+				fmt.Fprintf(cmd.OutOrStdout(), "Skill %s uses external pointer mode (no archive snapshots; pinned via upstream)\n", id)
+				return nil
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Skill %s has no version snapshots (legacy unversioned entry)\n", id)
 			return nil
 		}
@@ -1392,6 +1458,7 @@ func init() {
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamAuthHeader, "upstream-auth-header", "", "custom HTTP auth header name for --upstream-auth (default: Authorization Bearer)")
 	skillAddCmd.Flags().StringVar(&skillAddVersion, "version", "", "explicit version label (overrides SKILL.md frontmatter)")
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
+	skillAddCmd.Flags().StringVar(&skillAddMode, "mode", "", "storage mode: bundled (default, encrypted in vault) or external (remote upstream pointer, not stored in vault)")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
 	skillAddCmd.MarkFlagsOneRequired("source", "upstream")
 
@@ -1409,6 +1476,8 @@ func init() {
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamMount, "mount", "", "mount path when binding a single upstream via --upstream (default: references/<id>; '.' for root)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuth, "upstream-auth", "", "secret reference for single upstream ({{env:group:key}}, {{text:group:key}}, env:VAR_NAME, or clear)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuthHeader, "upstream-auth-header", "", "custom HTTP auth header name for single upstream (or clear for Authorization Bearer)")
+	skillEditCmd.Flags().StringVar(&skillEditMode, "mode", "", "convert storage mode: bundled or external (remote root upstream only)")
+	skillEditCmd.Flags().BoolVar(&skillEditForce, "force", false, "with --mode external, discard unpushed local archive edits and re-pin from upstream")
 
 	skillListCmd.Flags().StringArrayVar(&skillListGroups, "group", nil, "filter by group(s) (primary + extra members; repeatable / comma-separated)")
 	skillListCmd.Flags().BoolVar(&skillListDefaultOnly, "default", false, "only list skills with effective default_install=true")
@@ -1712,11 +1781,15 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	type applyArchive struct {
-		data    []byte
-		version string
+	type applyPayload struct {
+		data       []byte
+		srcDir     string
+		sha256     string
+		version    string
+		isExternal bool
 	}
-	archives := map[string]applyArchive{}
+	payloads := map[string]applyPayload{}
+	batchFetch := newBatchSkillFetchOptions()
 	failures := 0
 	changes := 0
 	fmt.Fprintln(out, "Plan:")
@@ -1727,30 +1800,65 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(errOut, "warning: skipped %s (%s): %s\n", tgt.skip.ID, tgt.skip.Target, tgt.skip.Reason)
 			continue
 		}
-		_, archive, targetVer, err := ctx.mgr.ArchiveVersion(id, tgt.version)
-		if err == nil {
-			var items []skill.PlanItem
-			items, err = tgt.applier.PlanWithOptions(id, archive, skill.ApplyOptions{
-				ExtraInfo: tgt.entry.ExtraInfo,
-				Version:   targetVer,
-				Adopt:     skillApplyAdopt,
-			})
-			if err == nil {
-				archives[id] = applyArchive{data: archive, version: targetVer}
-				for _, it := range items {
-					fmt.Fprintf(out, "  [%s] %s -> %s%s\n", it.Action, it.ID, it.Target, formatApplyVersionSuffix(it))
-					switch {
-					case isWarningSkip(it.Action):
-						fmt.Fprintf(errOut, "warning: skipped %s: %s\n", it.Target, it.Reason)
-					case it.Action.Changes():
-						changes++
+		var (
+			items   []skill.PlanItem
+			payload applyPayload
+			planErr error
+		)
+		if tgt.entry.IsExternal() {
+			if tgt.version != "" {
+				planErr = fmt.Errorf("external skill %q does not support @%s version snapshots", id, tgt.version)
+			} else {
+				entry, cacheDir, cerr := ctx.mgr.EnsureExternalCached(commandContext(cmd), id, batchFetch)
+				if cerr != nil {
+					planErr = cerr
+				} else {
+					up, _ := entry.ExternalUpstream()
+					items, planErr = tgt.applier.PlanDirWithOptions(id, cacheDir, up.LastSyncedSHA256, skill.ApplyOptions{
+						ExtraInfo: tgt.entry.ExtraInfo,
+						Version:   up.LastSyncedVersion,
+						Adopt:     skillApplyAdopt,
+					})
+					if planErr == nil {
+						payload = applyPayload{
+							srcDir:     cacheDir,
+							sha256:     up.LastSyncedSHA256,
+							version:    up.LastSyncedVersion,
+							isExternal: true,
+						}
 					}
 				}
-				continue
+			}
+		} else {
+			_, archive, targetVer, aerr := ctx.mgr.ArchiveVersion(id, tgt.version)
+			if aerr != nil {
+				planErr = aerr
+			} else {
+				items, planErr = tgt.applier.PlanWithOptions(id, archive, skill.ApplyOptions{
+					ExtraInfo: tgt.entry.ExtraInfo,
+					Version:   targetVer,
+					Adopt:     skillApplyAdopt,
+				})
+				if planErr == nil {
+					payload = applyPayload{data: archive, version: targetVer}
+				}
 			}
 		}
+		if planErr == nil {
+			payloads[id] = payload
+			for _, it := range items {
+				fmt.Fprintf(out, "  [%s] %s -> %s%s\n", it.Action, it.ID, it.Target, formatApplyVersionSuffix(it))
+				switch {
+				case isWarningSkip(it.Action):
+					fmt.Fprintf(errOut, "warning: skipped %s: %s\n", it.Target, it.Reason)
+				case it.Action.Changes():
+					changes++
+				}
+			}
+			continue
+		}
 		failures++
-		fmt.Fprintf(errOut, "error: skill %s: %v\n", id, err)
+		fmt.Fprintf(errOut, "error: skill %s: %v\n", id, planErr)
 	}
 
 	finish := func() error {
@@ -1782,15 +1890,27 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 		if tgt.skip != nil || tgt.applier == nil {
 			continue
 		}
-		arc, ok := archives[id]
+		pl, ok := payloads[id]
 		if !ok {
 			continue
 		}
-		results, err := tgt.applier.ApplyWithOptions(id, arc.data, skill.ApplyOptions{
-			ExtraInfo: tgt.entry.ExtraInfo,
-			Version:   arc.version,
-			Adopt:     skillApplyAdopt,
-		})
+		var (
+			results []skill.Result
+			err     error
+		)
+		if pl.isExternal {
+			results, err = tgt.applier.ApplyDirWithOptions(id, pl.srcDir, pl.sha256, skill.ApplyOptions{
+				ExtraInfo: tgt.entry.ExtraInfo,
+				Version:   pl.version,
+				Adopt:     skillApplyAdopt,
+			})
+		} else {
+			results, err = tgt.applier.ApplyWithOptions(id, pl.data, skill.ApplyOptions{
+				ExtraInfo: tgt.entry.ExtraInfo,
+				Version:   pl.version,
+				Adopt:     skillApplyAdopt,
+			})
+		}
 		if err != nil {
 			failures++
 			auditOp(session.AuditOpSkill, "skill:"+id, false, "apply 失败")
@@ -1815,8 +1935,8 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 			auditOp(session.AuditOpSkill, "skill:"+id, false, "apply 失败")
 		} else {
 			auditTarget := "skill:" + id
-			if arc.version != "" {
-				auditTarget += "@" + arc.version
+			if pl.version != "" {
+				auditTarget += "@" + pl.version
 			}
 			auditOp(session.AuditOpSkill, auditTarget, true, "apply")
 		}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +14,9 @@ import (
 
 	"github.com/wii/senv/internal/storage"
 )
+
+// ErrExternalSkillNoArchive 表示目标 skill 处于 external 指针模式，不在 vault 内存储 .enc 归档。
+var ErrExternalSkillNoArchive = errors.New("external pointer skill has no vault archive")
 
 // Manager 管理 vault 中的 skill 条目：索引在数据目录的 skill_index.json，
 // 正文是加密的 ustar tar（skills/<group>/<id>.enc）。
@@ -53,50 +58,51 @@ func (m *Manager) cryptoKey() ([]byte, error) {
 
 // AddOptions 是 Add 的参数。
 type AddOptions struct {
-	ID             string
-	SourceDir      string
-	Group          string // 空：新建时用 default；Force 替换时沿用原分组
-	ExtraGroups    []string
-	Description    string
-	DescriptionSet bool // Force 替换时：false 且 Description=="" 则保留原说明；true 则按 Description 覆盖（可清空）
-	DefaultInstall *bool
-	InstallScope   string
-	InstallPath    string
-	Targets        []string
-	ExtraInfo      string
-	ExtraInfoSet   bool                    // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
+	ID                 string
+	SourceDir          string
+	Group              string // 空：新建时用 default；Force 替换时沿用原分组
+	ExtraGroups        []string
+	Description        string
+	DescriptionSet     bool // Force 替换时：false 且 Description=="" 则保留原说明；true 则按 Description 覆盖（可清空）
+	DefaultInstall     *bool
+	InstallScope       string
+	InstallPath        string
+	Targets            []string
+	ExtraInfo          string
+	ExtraInfoSet       bool                    // Force 替换时：false 且 ExtraInfo=="" 则保留原扩展信息；true 则按 ExtraInfo 覆盖（可清空）
 	Upstream           string                  // 单上游快捷入口：本地路径（~/... 或绝对路径）、http(s) URL 或 skillhub:// URI
 	UpstreamName       string                  // 配合 Upstream 使用的上游名称（缺省为 ID）
 	UpstreamMount      string                  // 配合 Upstream 使用的挂载路径（缺省为 references/<name>；"." 为单根模式）
 	UpstreamAuth       string                  // 配合 Upstream 使用的凭据引用（{{env:group:key}} / {{text:group:key}} / env:VAR）
 	UpstreamAuthHeader string                  // 配合 UpstreamAuth 使用的自定义 HTTP 头名（默认 Authorization Bearer）
 	UpstreamSet        bool                    // Force 替换时：true 则按本次传入覆盖上游配置
-	Upstreams      []storage.SkillUpstream // 多上游显式列表（优先级高于 Upstream 单字段）
-	UpstreamsSet   bool                    // Force 替换时：false 且 Upstreams 为空则保留原上游列表
-	Fetch          FetchOptions
-	Version        string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
-	Note           string // 本次版本发布说明
+	Upstreams          []storage.SkillUpstream // 多上游显式列表（优先级高于 Upstream 单字段）
+	UpstreamsSet       bool                    // Force 替换时：false 且 Upstreams 为空则保留原上游列表
+	Fetch              FetchOptions
+	Version            string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
+	Note               string // 本次版本发布说明
+	StorageMode        string // "" / "bundled"（默认密文托管）或 "external"（单根远端指针，不入 vault）
 	// Force 允许替换已存在的同 id skill 或同版本号快照（CreatedAt 与未传入的元数据保留）。
 	Force bool
 }
 
-// EditOptions 是 Edit 的参数（只修改索引元数据，不解包重打 tar；改组时迁移密文）。
+// EditOptions 是 Edit 的参数（只修改索引元数据，不解包重打 tar；改组时迁移密文；--mode 时支持 bundled <-> external 互转）。
 type EditOptions struct {
-	ID                string
-	Group             *string
-	AddGroups         []string
-	RemoveGroups      []string
-	Description       *string
-	DefaultInstallSet bool
-	DefaultInstall    *bool // DefaultInstallSet=true 且为 nil 表示清除回继承
-	InstallScopeSet   bool
-	InstallScope      string // InstallScopeSet=true 且为空串表示清除回继承
-	InstallPathSet    bool
-	InstallPath       string // InstallPathSet=true 且为空串表示清除回继承
-	TargetsSet        bool
-	Targets           []string // TargetsSet=true 且为空表示清除回继承
-	ExtraInfoSet      bool
-	ExtraInfo         string // ExtraInfoSet=true 且为空串表示清空扩展信息
+	ID                    string
+	Group                 *string
+	AddGroups             []string
+	RemoveGroups          []string
+	Description           *string
+	DefaultInstallSet     bool
+	DefaultInstall        *bool // DefaultInstallSet=true 且为 nil 表示清除回继承
+	InstallScopeSet       bool
+	InstallScope          string // InstallScopeSet=true 且为空串表示清除回继承
+	InstallPathSet        bool
+	InstallPath           string // InstallPathSet=true 且为空串表示清除回继承
+	TargetsSet            bool
+	Targets               []string // TargetsSet=true 且为空表示清除回继承
+	ExtraInfoSet          bool
+	ExtraInfo             string // ExtraInfoSet=true 且为空串表示清空扩展信息
 	UpstreamSet           bool
 	Upstream              string // UpstreamSet=true 且为空串表示清空全部上游；单上游时快捷修改 source
 	UpstreamMount         string // 配合单上游首次绑定时指定 mount（缺省为 references/<id>）
@@ -104,6 +110,10 @@ type EditOptions struct {
 	UpstreamAuth          string // 单上游时快捷修改 auth（空串表示清空）
 	UpstreamAuthHeaderSet bool
 	UpstreamAuthHeader    string // 单上游时快捷修改 auth_header（空串表示回默认 Authorization）
+	StorageModeSet        bool
+	StorageMode           string       // "bundled" | "external"
+	Force                 bool         // bundled -> external 存在本地修改时允许按远端重锁
+	Fetch                 FetchOptions // 模式转换或修改 external 上游时的拉取与缓存选项
 }
 
 // EditUpstreamOptions 控制 EditUpstreamWithOptions 的字段更新（nil 表示保持原值）。
@@ -224,6 +234,13 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 	}
 	opts.ExtraInfo = extraInfo
 
+	storageMode, err := storage.ValidateSkillStorageMode(opts.StorageMode)
+	if err != nil {
+		return nil, err
+	}
+	opts.StorageMode = storageMode
+	isExternal := storageMode == storage.SkillStorageExternal
+
 	resolvedUpstreams := opts.Upstreams
 	if len(resolvedUpstreams) == 0 && !opts.UpstreamsSet && strings.TrimSpace(opts.Upstream) != "" {
 		upName := strings.TrimSpace(opts.UpstreamName)
@@ -232,7 +249,11 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 		}
 		upMount := strings.TrimSpace(opts.UpstreamMount)
 		if upMount == "" {
-			upMount = storage.DefaultSkillUpstreamMount(upName)
+			if isExternal {
+				upMount = storage.SkillUpstreamRootMount
+			} else {
+				upMount = storage.DefaultSkillUpstreamMount(upName)
+			}
 		}
 		resolvedUpstreams = []storage.SkillUpstream{{
 			Name:       upName,
@@ -260,6 +281,48 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 	}
 	opts.Upstreams = resolvedUpstreams
 	opts.Upstream = ""
+
+	if isExternal {
+		if strings.TrimSpace(opts.SourceDir) != "" {
+			return nil, fmt.Errorf("external mode cannot be used with --source; specify only --upstream")
+		}
+		if strings.TrimSpace(opts.Version) != "" || strings.TrimSpace(opts.Note) != "" {
+			return nil, fmt.Errorf("external mode does not support --version or --note (pin is tracked via upstream fingerprint)")
+		}
+		if len(opts.Upstreams) != 1 {
+			return nil, fmt.Errorf("external mode requires exactly one remote root upstream")
+		}
+		if err := validateExternalEntryUpstream(opts.ID, opts.Upstreams[0]); err != nil {
+			return nil, err
+		}
+		if opts.InstallScope == storage.SkillScopeGlobal && opts.InstallPath != "" {
+			return nil, fmt.Errorf("install_path cannot be set when install_scope is global")
+		}
+		fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
+		fetchedTree, err := FetchExternalTree(context.Background(), opts.ID, opts.Upstreams[0], fetchOpts)
+		if err != nil {
+			return nil, err
+		}
+		if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil {
+			if _, werr := WriteExternalCache(cacheDir, opts.ID, fetchedTree.SubtreeSHA256, fetchedTree.Files, fetchedTree.ExecModes); werr != nil {
+				return nil, werr
+			}
+		}
+		opts.Upstreams[0].LastSyncedSHA256 = fetchedTree.SubtreeSHA256
+		opts.Upstreams[0].LastSyncedVersion = fetchedTree.Version
+		opts.Upstreams[0].LastSyncedFingerprint = fetchedTree.Fingerprint
+
+		var result *storage.SkillEntry
+		err = m.mutate(func(locked *Manager) error {
+			entry, err := locked.addExternalLocked(opts, fetchedTree)
+			result = entry
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
 
 	note, err := storage.ValidateSkillVersionNote(opts.Note)
 	if err != nil {
@@ -313,6 +376,9 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 		if len(opts.Upstreams) == 1 && opts.Upstreams[0].IsRoot() {
 			fetched, err := FetchUpstreamSpec(context.Background(), opts.ID, opts.Upstreams[0], fetchOpts)
 			if err != nil {
+				if isArchiveLimitError(err) && storage.IsRemoteSkillUpstream(opts.Upstreams[0].Source) {
+					return nil, fmt.Errorf("%w (hint: use --mode external to store this remote upstream as a pointer without bundling into the vault)", err)
+				}
 				return nil, err
 			}
 			archive = fetched.Archive
@@ -531,8 +597,8 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 	now := time.Now()
 	versions := append([]storage.SkillVersion(nil), existing.Versions...)
 
-	// 存量无版本 skill 首次版本化升级时，自动把旧归档留存为快照，防止历史丢失。
-	if exists && len(existing.Versions) == 0 {
+	// 存量无版本 bundled skill 首次版本化升级时，自动把旧归档留存为快照，防止历史丢失。
+	if exists && !existing.IsExternal() && len(existing.Versions) == 0 {
 		oldArchive, loadErr := m.storage.LoadSkillWithKey(existing.NormalizedGroup(), opts.ID, key)
 		if loadErr == nil {
 			oldHash := sha256Hex(oldArchive)
@@ -568,8 +634,8 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		}
 	}
 
-	// 改组时把已有版本快照一并迁入新组（先写新组，索引落盘后再清旧组）。
-	if exists && existing.NormalizedGroup() != group {
+	// 改组时把已有 bundled 版本快照一并迁入新组（先写新组，索引落盘后再清旧组）。
+	if exists && !existing.IsExternal() && existing.NormalizedGroup() != group {
 		for _, v := range existing.Versions {
 			verArchive, err := m.storage.LoadSkillVersionWithKey(existing.NormalizedGroup(), opts.ID, v.Version, key)
 			if err != nil {
@@ -657,7 +723,122 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		return nil, fmt.Errorf("failed to save skill index: %w", err)
 	}
 	// 索引已指向新位置后再清理旧分组里的密文；失败只留下可被 doctor 看到的孤儿文件。
+	if exists && !existing.IsExternal() && existing.NormalizedGroup() != group {
+		if err := m.storage.DeleteSkill(existing.NormalizedGroup(), opts.ID); err != nil {
+			return nil, err
+		}
+		for _, v := range existing.Versions {
+			if err := m.storage.DeleteSkillVersion(existing.NormalizedGroup(), opts.ID, v.Version); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return &entry, nil
+}
+
+func (m *Manager) addExternalLocked(opts AddOptions, tree *FetchedTree) (*storage.SkillEntry, error) {
+	key, err := m.cryptoKey()
+	if err != nil {
+		return nil, err
+	}
+	index, err := m.storage.LoadSkillIndexWithKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load skill index: %w", err)
+	}
+	existing, exists := index.Skills[opts.ID]
+	group := opts.Group
+	if group == "" {
+		group = storage.SkillDefaultGroup
+		if exists {
+			group = existing.NormalizedGroup()
+		}
+	}
+	if exists && !opts.Force {
+		if opts.Group != "" && opts.Group != existing.NormalizedGroup() {
+			return nil, fmt.Errorf("skill %q already exists in group %q (ids are unique across groups); use --force to move or replace it", opts.ID, existing.NormalizedGroup())
+		}
+		return nil, fmt.Errorf("skill %q already exists in group %q (ids are unique across groups); use --force to replace it", opts.ID, existing.NormalizedGroup())
+	}
+
+	desc := opts.Description
+	defaultInstall := opts.DefaultInstall
+	installScope := opts.InstallScope
+	installPath := opts.InstallPath
+	targets := opts.Targets
+	extraInfo := opts.ExtraInfo
+	if exists {
+		if !opts.DescriptionSet && opts.Description == "" {
+			desc = existing.Description
+		}
+		if defaultInstall == nil {
+			defaultInstall = existing.DefaultInstall
+		}
+		if installScope == "" {
+			installScope = existing.InstallScope
+		}
+		if installPath == "" {
+			installPath = existing.InstallPath
+		}
+		if len(targets) == 0 {
+			targets = existing.Targets
+		}
+		if !opts.ExtraInfoSet && opts.ExtraInfo == "" {
+			extraInfo = existing.ExtraInfo
+		}
+	}
+	if installScope == storage.SkillScopeGlobal && installPath != "" {
+		return nil, fmt.Errorf("install_path cannot be set when install_scope is global")
+	}
+
+	now := time.Now()
+	entry := storage.SkillEntry{
+		ID:             opts.ID,
+		Group:          group,
+		Description:    desc,
+		DefaultInstall: defaultInstall,
+		InstallScope:   installScope,
+		InstallPath:    installPath,
+		Targets:        targets,
+		ExtraInfo:      extraInfo,
+		Upstreams:      opts.Upstreams,
+		StorageMode:    storage.SkillStorageExternal,
+		ExternalFiles:  tree.FileCount,
+		ExternalSize:   tree.TotalBytes,
+		EncryptedFile:  "",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if exists {
+		entry.CreatedAt = existing.CreatedAt
+	}
+	if entry.InstallPath != "" && index.EffectivePolicy(entry).InstallScope != storage.SkillScopeProject {
+		return nil, fmt.Errorf("install_path %q requires install_scope=project (on the skill or its group %q)", entry.InstallPath, group)
+	}
+
+	for _, extraGrp := range opts.ExtraGroups {
+		if extraGrp == group {
+			continue
+		}
+		grp, err := ensureExistingGroupLocked(index, extraGrp)
+		if err != nil {
+			return nil, err
+		}
+		addMemberToGroup(&grp, opts.ID)
+		index.Groups[extraGrp] = grp
+	}
 	if exists && existing.NormalizedGroup() != group {
+		if grp, ok := index.Groups[group]; ok {
+			removeMemberFromGroup(&grp, opts.ID)
+			index.Groups[group] = grp
+		}
+	}
+
+	index.Skills[opts.ID] = entry
+	if err := m.storage.SaveSkillIndexWithKey(index, key); err != nil {
+		return nil, fmt.Errorf("failed to save skill index: %w", err)
+	}
+	// 若 --force 将存量 bundled 替换为 external，索引落盘后删除所有旧密文（sync 自动生成 tombstone 清理远端）。
+	if exists && !existing.IsExternal() {
 		if err := m.storage.DeleteSkill(existing.NormalizedGroup(), opts.ID); err != nil {
 			return nil, err
 		}
@@ -774,6 +955,178 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		}
 		newUpstreamAuthHeader = h
 	}
+	var newStorageMode string
+	if opts.StorageModeSet {
+		sm, err := storage.ValidateSkillStorageMode(opts.StorageMode)
+		if err != nil {
+			return nil, err
+		}
+		newStorageMode = sm
+	}
+
+	// 涉及模式转换或修改 external 上游 source 时，在持锁前先准备所需内容（网络拉取或零网络快路径），避免持锁跨网。
+	var (
+		preparedExternalTree *FetchedTree
+		preparedBundledArc   []byte
+		preparedBundledVer   string
+	)
+	if opts.StorageModeSet || opts.UpstreamSet || opts.UpstreamAuthSet || opts.UpstreamAuthHeaderSet {
+		preEntry, preErr := m.Get(opts.ID)
+		if preErr != nil {
+			return nil, preErr
+		}
+		targetIsExternal := preEntry.IsExternal()
+		if opts.StorageModeSet {
+			targetIsExternal = newStorageMode == storage.SkillStorageExternal
+		}
+		fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
+
+		if targetIsExternal {
+			// 计算转换/编辑后的唯一候选上游。
+			if opts.UpstreamSet && newUpstream == "" {
+				return nil, fmt.Errorf("external skill %q cannot clear its upstream (switch to --mode bundled first or remove the skill)", opts.ID)
+			}
+			curUps := preEntry.EffectiveUpstreams()
+			var cand storage.SkillUpstream
+			switch len(curUps) {
+			case 0:
+				if !opts.UpstreamSet || newUpstream == "" {
+					return nil, fmt.Errorf("external skill %q requires a remote root upstream (pass --upstream <url>)", opts.ID)
+				}
+				mnt := newUpstreamMount
+				if mnt == "" {
+					mnt = storage.SkillUpstreamRootMount
+				}
+				cand = storage.SkillUpstream{
+					Name:       opts.ID,
+					Source:     newUpstream,
+					Mount:      mnt,
+					Auth:       newUpstreamAuth,
+					AuthHeader: newUpstreamAuthHeader,
+				}
+			case 1:
+				cand = curUps[0]
+				if opts.UpstreamSet {
+					if cand.Source != newUpstream {
+						cand.Source = newUpstream
+						cand.LastSyncedSHA256 = ""
+						cand.LastSyncedVersion = ""
+						cand.LastSyncedFingerprint = ""
+					}
+					if newUpstreamMount != "" {
+						cand.Mount = newUpstreamMount
+					}
+				}
+				if opts.UpstreamAuthSet {
+					cand.Auth = newUpstreamAuth
+					if cand.Auth == "" && !opts.UpstreamAuthHeaderSet {
+						cand.AuthHeader = ""
+					}
+				}
+				if opts.UpstreamAuthHeaderSet {
+					cand.AuthHeader = newUpstreamAuthHeader
+				}
+			default:
+				return nil, fmt.Errorf("external skill %q supports only a single root upstream (currently has %d)", opts.ID, len(curUps))
+			}
+			if err := validateExternalEntryUpstream(opts.ID, cand); err != nil {
+				return nil, err
+			}
+
+			needFetch := false
+			if !preEntry.IsExternal() {
+				// bundled -> external：优先尝试零网络快路径（复用已同步且无本地修改的 .enc）。
+				_, archiveBytes, _, aerr := m.ArchiveVersion(opts.ID, "")
+				if aerr != nil {
+					return nil, aerr
+				}
+				_, curFiles, curExec, rerr := ReadArchiveFilesWithModes(archiveBytes)
+				if rerr != nil {
+					return nil, fmt.Errorf("read current archive: %w", rerr)
+				}
+				curHash := SubtreeHash(curFiles, curExec)
+				if cand.LastSyncedSHA256 != "" && curHash != cand.LastSyncedSHA256 && !opts.Force {
+					return nil, fmt.Errorf("skill %q has local modifications compared to last synced upstream (%s != %s); push upstream first or re-run with --force to discard local edits and pin upstream",
+						opts.ID, curHash[:12], cand.LastSyncedSHA256[:12])
+				}
+				hasPin := cand.LastSyncedSHA256 != "" && curHash == cand.LastSyncedSHA256
+				if hasPin && ClassifyUpstream(cand.Source) == UpstreamKindGitHub && !validGitHubSHARE.MatchString(cand.LastSyncedFingerprint) {
+					hasPin = false
+				}
+				if hasPin && !opts.Force {
+					fc, tb, _, verr := ValidateFetchedTree(opts.ID, curFiles, curExec, true)
+					if verr != nil {
+						return nil, verr
+					}
+					if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil {
+						if _, werr := WriteExternalCache(cacheDir, opts.ID, curHash, curFiles, curExec); werr != nil {
+							return nil, werr
+						}
+					}
+					preparedExternalTree = &FetchedTree{
+						Files:         curFiles,
+						ExecModes:     curExec,
+						SubtreeSHA256: curHash,
+						Version:       cand.LastSyncedVersion,
+						Fingerprint:   cand.LastSyncedFingerprint,
+						FileCount:     fc,
+						TotalBytes:    tb,
+					}
+				} else {
+					needFetch = true
+				}
+			} else if opts.UpstreamSet && cand.Source != curUps[0].Source {
+				// external 修改 source：必须拉取新源并重新锁定指纹/SHA。
+				needFetch = true
+			}
+			if needFetch {
+				tree, ferr := FetchExternalTree(context.Background(), opts.ID, cand, fetchOpts)
+				if ferr != nil {
+					return nil, ferr
+				}
+				if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil {
+					if _, werr := WriteExternalCache(cacheDir, opts.ID, tree.SubtreeSHA256, tree.Files, tree.ExecModes); werr != nil {
+						return nil, werr
+					}
+				}
+				preparedExternalTree = tree
+			}
+		} else if preEntry.IsExternal() && opts.StorageModeSet {
+			// external -> bundled：从缓存或锁定上游物化目录，经 bundled 1 MiB/8 MiB/ustar 校验打包。
+			_, dir, cerr := m.EnsureExternalCached(context.Background(), opts.ID, fetchOpts)
+			if cerr != nil {
+				return nil, cerr
+			}
+			files, execModes, _, _, rerr := ReadDirTree(dir, BundledFetchLimits)
+			if rerr != nil {
+				return nil, fmt.Errorf("convert external skill %q to bundled: %w", opts.ID, rerr)
+			}
+			arc, perr := PackFiles(files, execModes)
+			if perr != nil {
+				return nil, fmt.Errorf("pack skill %q for bundled mode: %w", opts.ID, perr)
+			}
+			parsed, verr := Validate(arc, opts.ID)
+			if verr != nil {
+				return nil, verr
+			}
+			preparedBundledArc = arc
+			if v := ParseVersion(parsed.SkillMD); v != "" {
+				if nv, nvErr := storage.ValidateSkillVersion(v); nvErr == nil && len(opts.ID)+1+len(nv) <= storage.MaxSkillStorageKeyLen {
+					preparedBundledVer = nv
+				}
+			}
+			if preparedBundledVer == "" {
+				if up, ok := preEntry.ExternalUpstream(); ok && up.LastSyncedVersion != "" {
+					if nv, nvErr := storage.ValidateSkillVersion(up.LastSyncedVersion); nvErr == nil && len(opts.ID)+1+len(nv) <= storage.MaxSkillStorageKeyLen {
+						preparedBundledVer = nv
+					}
+				}
+			}
+			if preparedBundledVer == "" {
+				preparedBundledVer = "v1"
+			}
+		}
+	}
 
 	var result *storage.SkillEntry
 	err = m.mutate(func(locked *Manager) error {
@@ -792,10 +1145,18 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		updated := existing
 		oldGroup := existing.NormalizedGroup()
 		targetGroup := oldGroup
+		wasExternal := existing.IsExternal()
+		targetExternal := wasExternal
+		if opts.StorageModeSet {
+			targetExternal = newStorageMode == storage.SkillStorageExternal
+		}
+
 		if opts.Group != nil {
 			targetGroup = newGroup
 			updated.Group = targetGroup
-			updated.EncryptedFile = storage.SkillEncryptedFile(targetGroup, opts.ID)
+			if !targetExternal {
+				updated.EncryptedFile = storage.SkillEncryptedFile(targetGroup, opts.ID)
+			}
 		}
 		if opts.Description != nil {
 			updated.Description = newDesc
@@ -821,6 +1182,9 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		if opts.UpstreamSet || opts.UpstreamAuthSet || opts.UpstreamAuthHeaderSet {
 			updated.Upstream = ""
 			if opts.UpstreamSet && newUpstream == "" {
+				if targetExternal {
+					return fmt.Errorf("external skill %q cannot clear its upstream (switch to --mode bundled first)", opts.ID)
+				}
 				updated.Upstreams = nil
 			} else {
 				curUps := existing.EffectiveUpstreams()
@@ -831,7 +1195,11 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 					}
 					mnt := newUpstreamMount
 					if mnt == "" {
-						mnt = storage.DefaultSkillUpstreamMount(opts.ID)
+						if targetExternal {
+							mnt = storage.SkillUpstreamRootMount
+						} else {
+							mnt = storage.DefaultSkillUpstreamMount(opts.ID)
+						}
 					}
 					u := storage.SkillUpstream{
 						Name:       opts.ID,
@@ -853,6 +1221,9 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 							u.LastSyncedFingerprint = ""
 						}
 						if newUpstreamMount != "" && newUpstreamMount != u.Mount {
+							if targetExternal && newUpstreamMount != storage.SkillUpstreamRootMount {
+								return fmt.Errorf("external skill %q requires root mount %q", opts.ID, storage.SkillUpstreamRootMount)
+							}
 							u.Mount = newUpstreamMount
 							u.LastSyncedSHA256 = ""
 							u.LastSyncedVersion = ""
@@ -878,6 +1249,51 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 				}
 			}
 		}
+
+		// 应用 external 锁定元数据或模式转换。
+		if targetExternal {
+			if len(updated.Upstreams) != 1 {
+				return fmt.Errorf("external skill %q requires exactly one remote root upstream", opts.ID)
+			}
+			if err := validateExternalEntryUpstream(opts.ID, updated.Upstreams[0]); err != nil {
+				return err
+			}
+			if preparedExternalTree != nil {
+				updated.Upstreams[0].LastSyncedSHA256 = preparedExternalTree.SubtreeSHA256
+				updated.Upstreams[0].LastSyncedVersion = preparedExternalTree.Version
+				updated.Upstreams[0].LastSyncedFingerprint = preparedExternalTree.Fingerprint
+				updated.ExternalFiles = preparedExternalTree.FileCount
+				updated.ExternalSize = preparedExternalTree.TotalBytes
+			}
+			updated.StorageMode = storage.SkillStorageExternal
+			updated.EncryptedFile = ""
+			updated.CurrentVersion = ""
+			updated.Versions = nil
+		} else if wasExternal && opts.StorageModeSet {
+			if len(preparedBundledArc) == 0 {
+				return fmt.Errorf("missing packed archive for bundled conversion of %q", opts.ID)
+			}
+			now := time.Now()
+			if err := locked.storage.SaveSkillVersionWithKey(targetGroup, opts.ID, preparedBundledVer, preparedBundledArc, key); err != nil {
+				return err
+			}
+			if err := locked.storage.SaveSkillWithKey(targetGroup, opts.ID, preparedBundledArc, key); err != nil {
+				return err
+			}
+			updated.StorageMode = ""
+			updated.ExternalFiles = 0
+			updated.ExternalSize = 0
+			updated.EncryptedFile = storage.SkillEncryptedFile(targetGroup, opts.ID)
+			updated.CurrentVersion = preparedBundledVer
+			updated.Versions = []storage.SkillVersion{{
+				Version:   preparedBundledVer,
+				SHA256:    sha256Hex(preparedBundledArc),
+				Size:      len(preparedBundledArc),
+				Note:      "converted from external pointer mode",
+				CreatedAt: now,
+			}}
+		}
+
 		if updated.InstallScope == storage.SkillScopeGlobal && updated.InstallPath != "" {
 			return fmt.Errorf("install_path cannot be set when install_scope is global")
 		}
@@ -915,7 +1331,7 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 			index.Groups[g] = grp
 		}
 
-		if targetGroup != oldGroup {
+		if !wasExternal && !targetExternal && targetGroup != oldGroup {
 			archive, err := locked.storage.LoadSkillWithKey(oldGroup, opts.ID, key)
 			if err != nil {
 				return err
@@ -938,7 +1354,8 @@ func (m *Manager) Edit(opts EditOptions) (*storage.SkillEntry, error) {
 		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
 			return fmt.Errorf("failed to save skill index: %w", err)
 		}
-		if targetGroup != oldGroup {
+		// 索引落盘后删除不再需要的旧 .enc（改组或 bundled -> external）。
+		if !wasExternal && (targetExternal || targetGroup != oldGroup) {
 			if err := locked.storage.DeleteSkill(oldGroup, opts.ID); err != nil {
 				return err
 			}
@@ -994,6 +1411,9 @@ func (m *Manager) AddUpstream(id string, spec storage.SkillUpstream) (*storage.S
 		existing, ok := index.Skills[id]
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
+		}
+		if existing.IsExternal() {
+			return fmt.Errorf("external skill %q supports only a single root upstream (switch to --mode bundled to bind multiple upstreams)", id)
 		}
 		next := append(existing.EffectiveUpstreams(), normSpec)
 		validated, err := storage.ValidateSkillUpstreams(next)
@@ -1088,6 +1508,9 @@ func (m *Manager) EditUpstreamWithOptions(id, name string, opts EditUpstreamOpti
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
 		}
+		if existing.IsExternal() {
+			return fmt.Errorf("external skill %q cannot remove its upstream (switch to --mode bundled first or remove the skill)", id)
+		}
 		ups := existing.EffectiveUpstreams()
 		found := -1
 		for i, u := range ups {
@@ -1100,10 +1523,16 @@ func (m *Manager) EditUpstreamWithOptions(id, name string, opts EditUpstreamOpti
 			return fmt.Errorf("upstream %q not found on skill %q", normName, id)
 		}
 		if opts.Source != nil && ups[found].Source != newSrc {
+			if existing.IsExternal() {
+				return fmt.Errorf("external skill %q upstream source must be changed via 'senv skill edit %s --upstream <url>' so the new pin is verified", id, id)
+			}
 			ups[found].Source = newSrc
 			ups[found].LastSyncedFingerprint = ""
 		}
 		if opts.Mount != nil && ups[found].Mount != newMount {
+			if existing.IsExternal() && newMount != storage.SkillUpstreamRootMount {
+				return fmt.Errorf("external skill %q requires root mount %q", id, storage.SkillUpstreamRootMount)
+			}
 			ups[found].Mount = newMount
 			ups[found].LastSyncedSHA256 = ""
 			ups[found].LastSyncedVersion = ""
@@ -1162,6 +1591,9 @@ func (m *Manager) RemoveUpstream(id, name string) (*storage.SkillEntry, error) {
 		existing, ok := index.Skills[id]
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
+		}
+		if existing.IsExternal() {
+			return fmt.Errorf("external skill %q cannot remove its upstream (switch to --mode bundled first or remove the skill)", id)
 		}
 		ups := existing.EffectiveUpstreams()
 		var kept []storage.SkillUpstream
@@ -1852,19 +2284,22 @@ func (m *Manager) Get(id string) (*storage.SkillEntry, error) {
 	return &entry, nil
 }
 
-// Detail 是 Show 的结果：索引元数据 + 生效策略 + 归档清单（不含文件内容）。
+// Detail 是 Show 的结果：索引元数据 + 生效策略 + 归档/缓存清单（不含文件内容）。
 type Detail struct {
 	Entry          storage.SkillEntry
 	Policy         storage.SkillEffectivePolicy
 	ExtraGroups    []string
 	DisplayVersion string // 实际展示的版本（为空表示存量无版本）
 	Entries        []Entry
-	// ArchiveSize 是入库归档明文字节数（gzip 归档为压缩后大小）。
+	// ArchiveSize 是入库归档明文字节数（gzip 归档为压缩后大小；external 为 0）。
 	ArchiveSize int
 	// Compressed 表示归档是否为 gzip 压缩的 tar.gz。
 	Compressed bool
-	// UncompressedSize 是解压后 ustar tar 的字节数。
+	// UncompressedSize 是解压后 ustar tar 的字节数（external 为内容总字节数）。
 	UncompressedSize int
+	// Cached / CacheDir 仅对 external 模式有意义：表示本机内容寻址缓存是否已命中。
+	Cached   bool
+	CacheDir string
 }
 
 // GetWithPolicy 返回单个 skill 的索引元数据与生效安装策略。
@@ -1898,10 +2333,39 @@ func (m *Manager) Show(id string) (*Detail, error) {
 }
 
 // ShowVersion 解密并校验 skill 指定版本（为空时取当前活跃版）归档，返回元数据与文件清单。
+// external 模式下不触网：优先读取本机缓存目录列出文件清单，未命中时仅返回索引元数据。
 func (m *Manager) ShowVersion(id, version string) (*Detail, error) {
+	return m.ShowVersionWithFetchOptions(id, version, FetchOptions{})
+}
+
+// ShowVersionWithFetchOptions 与 ShowVersion 相同，支持显式覆写 external 缓存根目录。
+func (m *Manager) ShowVersionWithFetchOptions(id, version string, fetchOpts FetchOptions) (*Detail, error) {
 	entry, policy, extraGroups, err := m.getWithPolicyAndGroups(id)
 	if err != nil {
 		return nil, err
+	}
+	if entry.IsExternal() {
+		if strings.TrimSpace(version) != "" {
+			return nil, fmt.Errorf("external skill %q does not store archive versions (cannot show @%s)", id, version)
+		}
+		up, _ := entry.ExternalUpstream()
+		detail := &Detail{
+			Entry:            *entry,
+			Policy:           policy,
+			ExtraGroups:      extraGroups,
+			DisplayVersion:   up.LastSyncedVersion,
+			UncompressedSize: int(entry.ExternalSize),
+		}
+		if dir, ok := m.LookupExternalCacheDir(*entry, fetchOpts); ok {
+			detail.Cached = true
+			detail.CacheDir = dir
+			if entries, _, _, ierr := InspectDirEntries(dir); ierr == nil {
+				detail.Entries = entries
+			}
+		} else if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil && up.LastSyncedSHA256 != "" {
+			detail.CacheDir = ExternalCacheTreeDir(cacheDir, up.LastSyncedSHA256)
+		}
+		return detail, nil
 	}
 	archive, displayVer, err := m.loadArchiveForVersion(entry, version)
 	if err != nil {
@@ -1921,6 +2385,57 @@ func (m *Manager) ShowVersion(id, version string) (*Detail, error) {
 		Compressed:       a.Compressed,
 		UncompressedSize: a.UncompressedSize,
 	}, nil
+}
+
+// LookupExternalCacheDir 仅检查本机缓存是否已包含 external 条目当前锁定的内容树，绝不触发网络请求。
+func (m *Manager) LookupExternalCacheDir(entry storage.SkillEntry, opts FetchOptions) (string, bool) {
+	up, ok := entry.ExternalUpstream()
+	if !ok || up.LastSyncedSHA256 == "" {
+		return "", false
+	}
+	cacheDir, err := ResolveExternalCacheDir(opts)
+	if err != nil {
+		return "", false
+	}
+	return LookupExternalCache(cacheDir, up.LastSyncedSHA256)
+}
+
+// EnsureExternalCached 确保 external 指针型 skill 当前锁定内容已在本机缓存完整落盘并通过 SHA-256 校验：
+//   - 命中本机缓存且内容哈希一致时零网络直接返回缓存目录路径；
+//   - 未命中或缓存损坏时，按锁定指纹/版本从远端直拉校验并写入本机缓存。
+func (m *Manager) EnsureExternalCached(ctx context.Context, id string, opts FetchOptions) (*storage.SkillEntry, string, error) {
+	entry, err := m.Get(id)
+	if err != nil {
+		return nil, "", err
+	}
+	if !entry.IsExternal() {
+		return nil, "", fmt.Errorf("skill %q is not an external pointer skill", id)
+	}
+	up, ok := entry.ExternalUpstream()
+	if !ok {
+		return nil, "", fmt.Errorf("external skill %q is missing its root upstream", id)
+	}
+	cacheDir, err := ResolveExternalCacheDir(opts)
+	if err != nil {
+		return nil, "", err
+	}
+	if dir, hit := LookupExternalCache(cacheDir, up.LastSyncedSHA256); hit {
+		if valid, verr := VerifyCachedTreeHash(dir, up.LastSyncedSHA256); verr == nil && valid {
+			return entry, dir, nil
+		}
+		// 缓存目录损坏或被外部篡改：清理后按锁定指纹重拉恢复。
+		_ = os.RemoveAll(dir)
+	}
+	fetchOpts := m.withDefaultFetchOptions(opts)
+	tree, err := FetchExternalTreePinned(ctx, id, up, fetchOpts)
+	if err != nil {
+		return nil, "", err
+	}
+	dir, err := WriteExternalCache(cacheDir, id, tree.SubtreeSHA256, tree.Files, tree.ExecModes)
+	if err != nil {
+		return nil, "", err
+	}
+	return entry, dir, nil
 }
 
 // Archive 返回已解密当前活跃版 tar 明文，供展开（apply）使用。调用方展开前必须再用
@@ -1944,6 +2459,9 @@ func (m *Manager) ArchiveVersion(id, version string) (*storage.SkillEntry, []byt
 }
 
 func (m *Manager) loadArchiveForVersion(entry *storage.SkillEntry, version string) ([]byte, string, error) {
+	if entry != nil && entry.IsExternal() {
+		return nil, "", fmt.Errorf("%w: %s", ErrExternalSkillNoArchive, entry.ID)
+	}
 	key, err := m.cryptoKey()
 	if err != nil {
 		return nil, "", err
@@ -2002,6 +2520,9 @@ func (m *Manager) UseVersion(id, version string) (*storage.SkillEntry, error) {
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
 		}
+		if entry.IsExternal() {
+			return fmt.Errorf("external skill %q does not store archive versions (pin is tracked via upstream)", id)
+		}
 		if _, hasVer := entry.FindVersion(normVer); !hasVer {
 			return fmt.Errorf("version %q not found for skill %q", normVer, id)
 		}
@@ -2052,6 +2573,9 @@ func (m *Manager) RemoveVersion(id, version string) (*storage.SkillEntry, error)
 		entry, ok := index.Skills[id]
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
+		}
+		if entry.IsExternal() {
+			return fmt.Errorf("external skill %q does not store archive versions", id)
 		}
 		if entry.CurrentVersion == normVer {
 			return fmt.Errorf("cannot remove active version %q of skill %q; switch to another version first or use 'skill remove %s'", normVer, id, id)
@@ -2111,12 +2635,14 @@ func (m *Manager) Remove(id string) error {
 		if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
 			return fmt.Errorf("failed to save skill index: %w", err)
 		}
-		if err := locked.storage.DeleteSkill(entry.NormalizedGroup(), id); err != nil {
-			return err
-		}
-		for _, v := range entry.Versions {
-			if err := locked.storage.DeleteSkillVersion(entry.NormalizedGroup(), id, v.Version); err != nil {
+		if !entry.IsExternal() {
+			if err := locked.storage.DeleteSkill(entry.NormalizedGroup(), id); err != nil {
 				return err
+			}
+			for _, v := range entry.Versions {
+				if err := locked.storage.DeleteSkillVersion(entry.NormalizedGroup(), id, v.Version); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

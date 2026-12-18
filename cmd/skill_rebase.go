@@ -53,6 +53,9 @@ func runSkillRebase(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	localEntry := localDetail.Entry
+	if localEntry.IsExternal() {
+		return fmt.Errorf("skill %q 为 external 指针模式（无归档版本快照），无需 rebase", id)
+	}
 	if localEntry.CurrentVersion == "" {
 		return fmt.Errorf("skill %q 本地尚未版本化，无需 rebase", id)
 	}

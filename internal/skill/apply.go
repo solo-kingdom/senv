@@ -227,14 +227,18 @@ type treeNode struct {
 	data []byte
 }
 
-// expanded 是通过校验、已读入内存的归档（压缩前 ≤8 MiB，压缩后 ≤1 MiB），含可选追加的 extra_info 与目标版本。
+// expanded 是通过校验的待安装内容源：
+//   - bundled：已读入内存的归档（srcDir == ""，bytes 非空）；
+//   - external：已物化的本机缓存目录（srcDir != ""，流式比对与复制，不把大包常驻内存）。
 type expanded struct {
-	id      string
-	tree    map[string]treeNode // 文件与目录（含隐含父目录），不含根
-	bytes   []byte              // 解压后的 ustar tar
-	extra   string
-	version string
-	sha256  string
+	id         string
+	tree       map[string]treeNode // bundled 模式下的内存树（含隐含父目录），不含根
+	bytes      []byte              // bundled 模式下的解压 ustar tar
+	srcDir     string              // external 模式下的本机缓存目录
+	isExternal bool
+	extra      string
+	version    string
+	sha256     string
 }
 
 // AppendExtraToSkillMD 将扩展信息（extra_info）作为受管区块追加到 SKILL.md 末尾。
@@ -311,6 +315,76 @@ func prepare(id string, archive []byte, opts ApplyOptions) (*expanded, error) {
 		ex.tree[name] = treeNode{exec: fs.FileMode(hdr.Mode).Perm()&0o111 != 0, data: data}
 	}
 	return ex, nil
+}
+
+func prepareDir(id, srcDir, contentSHA256 string, opts ApplyOptions) (*expanded, error) {
+	if err := validateSkillTargetID(id); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(srcDir)
+	if err != nil {
+		return nil, fmt.Errorf("inspect skill source dir %q: %w", srcDir, err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("skill source %q must be a regular directory", srcDir)
+	}
+	skillMDPath := filepath.Join(srcDir, SkillFileName)
+	sfi, err := os.Lstat(skillMDPath)
+	if err != nil || !sfi.Mode().IsRegular() || sfi.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("skill source %q has no regular %s at its root", srcDir, SkillFileName)
+	}
+	skillMD, err := os.ReadFile(skillMDPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s in %q: %w", SkillFileName, srcDir, err)
+	}
+	gotName, err := ParseName(skillMD)
+	if err != nil {
+		return nil, err
+	}
+	if gotName != id {
+		return nil, fmt.Errorf("%s frontmatter name %q does not match skill id %q", SkillFileName, gotName, id)
+	}
+	return &expanded{
+		id:         id,
+		srcDir:     srcDir,
+		isExternal: true,
+		extra:      strings.TrimSpace(opts.ExtraInfo),
+		version:    strings.TrimSpace(opts.Version),
+		sha256:     strings.TrimSpace(contentSHA256),
+	}, nil
+}
+
+// PlanDirWithOptions 基于本机物化目录（external 缓存）规划各目标根上的安装动作，不写磁盘。
+func (a *Applier) PlanDirWithOptions(id, srcDir, contentSHA256 string, opts ApplyOptions) ([]PlanItem, error) {
+	ex, err := prepareDir(id, srcDir, contentSHA256, opts)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]PlanItem, 0, len(a.Roots))
+	for _, root := range a.Roots {
+		items = append(items, a.planRoot(ex, root, opts))
+	}
+	return items, nil
+}
+
+// ApplyDirWithOptions 基于本机物化目录（external 缓存）展开到各目标根并写入 .senv-owned。
+func (a *Applier) ApplyDirWithOptions(id, srcDir, contentSHA256 string, opts ApplyOptions) ([]Result, error) {
+	ex, err := prepareDir(id, srcDir, contentSHA256, opts)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]Result, 0, len(a.Roots))
+	for _, root := range a.Roots {
+		item := a.planRoot(ex, root, opts)
+		res := Result{PlanItem: item}
+		if item.Action.Changes() {
+			backup, err := a.install(ex, item)
+			res.Backup = backup
+			res.Err = err
+		}
+		results = append(results, res)
+	}
+	return results, nil
 }
 
 // Plan 校验归档并给出每个根上的动作，不写任何东西。
@@ -450,18 +524,29 @@ func (a *Applier) planRoot(ex *expanded, root string, opts ApplyOptions) PlanIte
 	default:
 		owned, _, _ := ReadOwnedMeta(target)
 		item.InstalledVersion = owned.Version
-		same, err := treeMatches(target, ex.tree)
+		var (
+			same bool
+			err  error
+		)
+		if ex.srcDir != "" {
+			same, err = dirMatches(target, ex.srcDir, ex.extra)
+		} else {
+			same, err = treeMatches(target, ex.tree)
+		}
 		switch {
 		case err != nil:
 			item.Action, item.Reason = ActionSkipConflict, fmt.Sprintf("cannot compare target: %v", err)
-		case same && (ex.version == "" || owned.Version == ex.version):
+		case same && (ex.version == "" || owned.Version == ex.version) && (!ex.isExternal || ex.sha256 == "" || owned.SHA256 == ex.sha256):
 			item.Action, item.Reason = ActionSkip, "content already up to date"
 		case same:
 			item.Action = ActionBackupOverwrite
-			if owned.Version != "" {
+			switch {
+			case ex.version != "" && owned.Version != "":
 				item.Reason = fmt.Sprintf("installed version %s -> %s", owned.Version, ex.version)
-			} else {
+			case ex.version != "":
 				item.Reason = fmt.Sprintf("version metadata updated to %s", ex.version)
+			default:
+				item.Reason = "ownership metadata updated for external mode"
 			}
 		default:
 			item.Action = ActionBackupOverwrite
@@ -583,11 +668,17 @@ func (a *Applier) install(ex *expanded, item PlanItem) (backup string, err error
 	defer func() { _ = os.RemoveAll(work) }()
 
 	staged := filepath.Join(work, ex.id)
-	if err := extractTree(staged, ex.bytes, ex.extra); err != nil {
-		return "", err
+	if ex.srcDir != "" {
+		if err := stageDirTree(staged, ex.srcDir, ex.extra); err != nil {
+			return "", err
+		}
+	} else {
+		if err := extractTree(staged, ex.bytes, ex.extra); err != nil {
+			return "", err
+		}
 	}
 	var ownedBytes []byte
-	if ex.version != "" {
+	if ex.version != "" || ex.isExternal {
 		meta := OwnedMeta{
 			ID:        ex.id,
 			Version:   ex.version,
@@ -809,6 +900,279 @@ func extractTree(dest string, tarBytes []byte, extra string) error {
 		}
 	}
 	// 目录权限最后设置：先建内容，再按归档收紧/放开，避免中途不可写。
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i].path) > len(dirs[j].path) })
+	for _, d := range dirs {
+		if err := os.Chmod(d.path, d.perm); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dirMatches 流式比较磁盘目标目录 target 与源目录 srcDir（叠加 extra_info）是否完全等价。
+// 跳过根下 .senv-owned；任何符号链接或特殊文件均判不等价。
+func dirMatches(target, srcDir, extra string) (bool, error) {
+	type srcItem struct {
+		dir  bool
+		exec bool
+		size int64
+		path string
+	}
+	want := make(map[string]srcItem)
+	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == srcDir {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if name == OwnedMarker {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("source entry %q is a symlink", name)
+		}
+		if d.IsDir() {
+			want[name] = srcItem{dir: true, path: path}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("source entry %q has unsupported file type", name)
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		want[name] = srcItem{
+			dir:  false,
+			exec: fi.Mode().Perm()&0o111 != 0,
+			size: fi.Size(),
+			path: path,
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+
+	seen := 0
+	same := true
+	trimmedExtra := strings.TrimSpace(extra)
+	err = filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == target {
+			return nil
+		}
+		rel, err := filepath.Rel(target, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if name == OwnedMarker {
+			return nil
+		}
+		item, ok := want[name]
+		if !ok {
+			same = false
+			return filepath.SkipAll
+		}
+		seen++
+		switch {
+		case d.IsDir():
+			if !item.dir {
+				same = false
+				return filepath.SkipAll
+			}
+		case d.Type().IsRegular():
+			if item.dir {
+				same = false
+				return filepath.SkipAll
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if (fi.Mode().Perm()&0o111 != 0) != item.exec {
+				same = false
+				return filepath.SkipAll
+			}
+			if name == SkillFileName && trimmedExtra != "" {
+				srcData, err := os.ReadFile(item.path)
+				if err != nil {
+					return err
+				}
+				wantData := AppendExtraToSkillMD(srcData, trimmedExtra)
+				if fi.Size() != int64(len(wantData)) {
+					same = false
+					return filepath.SkipAll
+				}
+				gotData, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(gotData, wantData) {
+					same = false
+					return filepath.SkipAll
+				}
+				return nil
+			}
+			if fi.Size() != item.size {
+				same = false
+				return filepath.SkipAll
+			}
+			eq, err := filesEqualStream(path, item.path)
+			if err != nil {
+				return err
+			}
+			if !eq {
+				same = false
+				return filepath.SkipAll
+			}
+		default:
+			same = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return same && seen == len(want), nil
+}
+
+func filesEqualStream(aPath, bPath string) (bool, error) {
+	fa, err := os.Open(aPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = fa.Close() }()
+	fb, err := os.Open(bPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = fb.Close() }()
+
+	bufA := make([]byte, 64*1024)
+	bufB := make([]byte, 64*1024)
+	for {
+		na, erra := io.ReadFull(fa, bufA)
+		nb, errb := io.ReadFull(fb, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		eofA := errors.Is(erra, io.EOF) || errors.Is(erra, io.ErrUnexpectedEOF)
+		eofB := errors.Is(errb, io.EOF) || errors.Is(errb, io.ErrUnexpectedEOF)
+		if erra != nil && !eofA {
+			return false, erra
+		}
+		if errb != nil && !eofB {
+			return false, errb
+		}
+		if eofA && eofB {
+			return true, nil
+		}
+		if eofA != eofB {
+			return false, nil
+		}
+	}
+}
+
+// stageDirTree 将 srcDir 安全流式复制到不存在的 dest，拒绝符号链接并追加 extra_info。
+func stageDirTree(dest, srcDir, extra string) error {
+	if err := os.Mkdir(dest, 0o755); err != nil {
+		return fmt.Errorf("create staged skill directory: %w", err)
+	}
+	if err := os.Chmod(dest, 0o755); err != nil {
+		return err
+	}
+	type dirMode struct {
+		path string
+		perm fs.FileMode
+	}
+	var dirs []dirMode
+	trimmedExtra := strings.TrimSpace(extra)
+	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == srcDir {
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if name == OwnedMarker {
+			return nil
+		}
+		if !filepath.IsLocal(filepath.FromSlash(name)) {
+			return fmt.Errorf("source path %q escapes the skill root", name)
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("source entry %q is a symlink: only regular files and directories are allowed", name)
+		}
+		dst := filepath.Join(dest, filepath.FromSlash(name))
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := fi.Mode().Perm()
+		if d.IsDir() {
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return err
+			}
+			dirs = append(dirs, dirMode{dst, (perm | 0o700) &^ 0o022})
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("source entry %q has unsupported file type %s", name, d.Type())
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		if name == SkillFileName && trimmedExtra != "" {
+			orig, rerr := os.ReadFile(path)
+			if rerr != nil {
+				_ = out.Close()
+				return rerr
+			}
+			if _, werr := out.Write(AppendExtraToSkillMD(orig, trimmedExtra)); werr != nil {
+				_ = out.Close()
+				return werr
+			}
+		} else {
+			in, oerr := os.Open(path)
+			if oerr != nil {
+				_ = out.Close()
+				return oerr
+			}
+			_, cerr := io.Copy(out, in)
+			_ = in.Close()
+			if cerr != nil {
+				_ = out.Close()
+				return cerr
+			}
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+		return os.Chmod(dst, (perm|0o600)&^0o022)
+	})
+	if err != nil {
+		return err
+	}
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i].path) > len(dirs[j].path) })
 	for _, d := range dirs {
 		if err := os.Chmod(d.path, d.perm); err != nil {

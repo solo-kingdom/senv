@@ -431,8 +431,9 @@ Encrypt public or private skill directories (with `SKILL.md` directly at their r
 
 ```bash
 senv skill group add public --description "public skills" --default-install --scope global
-senv skill add my-skill --source ./my-skill --description "notes"   # SKILL.md frontmatter name must equal the id
-senv skill add taskrail --upstream github://sunzhenkai/solo-skills/skills/taskrail --mount . --group public
+senv skill add my-skill --source ./my-skill --description "notes"                                      # bundled: encrypted in vault
+senv skill add archify --mode external --upstream github://tt-a1i/archify/archify --group public       # external pointer: pinned SHA + SHA-256 in index, no .enc in vault
+senv skill edit taskrail --mode external                                                               # convert single-root remote bundled skill to external pointer
 senv skill check-upstream --group public # batch-cached check; zero tarball download when commit SHA is unchanged
 senv skill pull --group public --dry-run # preview upstream updates (pass --yes to write new versions)
 senv skill list                          # list (filter with --group / --default / --scope / --json)
@@ -453,7 +454,7 @@ Notes:
 - **apply selectors**: one or more ids (multi-select), `--group`, `--default`, or `--all` (select-all). `--scope global|project` (omitted = auto-route by policy); `--target agents|claude|all` (repeatable/comma-separated).
 - **apply conflict policy & `--adopt`**: by default, if the target is a symbolic link, non-directory, or an existing directory without a `.senv-owned` marker, it is skipped with a warning. Passing `--adopt` backs up an existing unmanaged **plain directory** to `~/.local/state/senv/skill-apply/backups/` before atomically swapping in the new version with `.senv-owned`; symbolic links and non-directories are still always skipped. A marked directory whose content changed is likewise backed up before replacement. Global home comes from the OS; project root is the current working directory; neither is affected by `--path`.
 - **Existing symlinked skills are not migrated automatically**: they are never taken over. To bring one in, run `skill add` yourself and deal with the old symlink first.
-- **Size limits**: the packed directory is at most 1 MiB of plaintext; a `skill` entry may be at most 1.5 MiB of ciphertext on the server (other kinds stay at 512 KiB).
+- **Storage modes & size limits (ADR-0045)**: default `bundled` mode encrypts into the vault (≤ 1 MiB compressed, ≤ 8 MiB uncompressed, ≤ 1024 entries; ≤ 1.5 MiB ciphertext on server). `--mode external` tracks a single remote root upstream (`github://`, `skillhub://`, `http(s)://`) as a pinned pointer in `skill_index.json` without writing `.enc` files to the vault; `apply` materializes via a local content-addressed cache or pinned remote fetch (safety limits: 128 MiB total, 32 MiB single file, 8192 entries). Convert between modes anytime with `senv skill edit <id> --mode external|bundled`.
 - **With the server provider, upgrade senv-server first, then `skill add` / `senv sync`**: an old server does not know `skill` / `skill_index` and rejects the whole push batch (the git provider has no such constraint; see [docs/senv-server.md](docs/senv-server.md) for the release order).
 - **Batching**: one `senv sync` push is a single request and the server body limit defaults to 64 MB; stacking roughly 40+ full-size skills in one push may hit it, so add and sync in several rounds.
 - `description` lives in the plaintext index — keep secrets out of it; the directory contents themselves are encrypted.

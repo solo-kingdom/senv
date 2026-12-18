@@ -78,10 +78,24 @@ type skillTab struct {
 }
 
 type skillPlanEntry struct {
-	ID        string
-	Version   string
-	ExtraInfo string
-	Items     []skill.PlanItem
+	ID         string
+	Version    string
+	ExtraInfo  string
+	IsExternal bool
+	CacheDir   string
+	SHA256     string
+	Items      []skill.PlanItem
+}
+
+type skillPlanReadyMsg struct {
+	kind        string
+	all         bool
+	group       string
+	version     string
+	pendingID   string
+	planItems   []skill.PlanItem
+	planEntries []skillPlanEntry
+	err         string
 }
 
 type skillMode int
@@ -341,7 +355,68 @@ func (t *skillTab) statusFor(entries []storage.SkillEntry) ([]skillTargetStatus,
 	if err != nil {
 		return out, err.Error()
 	}
-	entry, archive, targetVer, err := t.mgr.Skill.ArchiveVersion(id, "")
+	entry, err := t.mgr.Skill.Get(id)
+	if err != nil {
+		return out, err.Error()
+	}
+	if entry.IsExternal() {
+		up, _ := entry.ExternalUpstream()
+		if cacheDir, ok := t.mgr.Skill.LookupExternalCacheDir(*entry, t.fetchOptions()); ok {
+			plan, perr := applier.PlanDirWithOptions(id, cacheDir, up.LastSyncedSHA256, skill.ApplyOptions{
+				ExtraInfo: entry.ExtraInfo,
+				Version:   up.LastSyncedVersion,
+			})
+			if perr != nil {
+				return out, perr.Error()
+			}
+			byRoot := map[string]skill.PlanItem{}
+			for _, item := range plan {
+				byRoot[item.Root] = item
+			}
+			for i := range out {
+				item, ok := byRoot[out[i].Root]
+				if !ok {
+					continue
+				}
+				out[i].Path = item.Target
+				out[i].Reason = item.Reason
+				out[i].State = skillStateForAction(item.Action)
+				out[i].VersionSuffix = skillVersionSuffix(item)
+			}
+			return out, ""
+		}
+		// 缓存未命中时纯本地读取目标目录与 .senv-owned，绝不在光标移动时触网。
+		for i := range out {
+			target := filepath.Join(applier.Base, filepath.FromSlash(out[i].Root), id)
+			out[i].Path = target
+			fi, lerr := os.Lstat(target)
+			switch {
+			case os.IsNotExist(lerr):
+				out[i].State = "not applied (remote)"
+			case lerr != nil:
+				out[i].State = "conflict"
+				out[i].Reason = lerr.Error()
+			case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
+				out[i].State = "conflict"
+			default:
+				owned, hasOwned, _ := skill.ReadOwnedMeta(target)
+				switch {
+				case !hasOwned:
+					out[i].State = "conflict"
+					out[i].Reason = "unmanaged directory"
+				case owned.SHA256 != "" && owned.SHA256 == up.LastSyncedSHA256:
+					out[i].State = "applied (uncached)"
+					if owned.Version != "" {
+						out[i].VersionSuffix = " (" + owned.Version + ")"
+					}
+				default:
+					out[i].State = "drifted (uncached)"
+				}
+			}
+		}
+		return out, ""
+	}
+	_, archive, targetVer, err := t.mgr.Skill.ArchiveVersion(id, "")
 	if err != nil {
 		return out, err.Error()
 	}
@@ -807,6 +882,19 @@ func (t *skillTab) Update(msg tea.Msg) (Tab, tea.Cmd) {
 		return t, nil
 	case skillUpstreamCheckedMsg:
 		return t.handleUpstreamChecked(msg)
+	case skillPlanReadyMsg:
+		if msg.err != "" {
+			return t, warnToast(msg.err)
+		}
+		t.planKind = msg.kind
+		t.planAll = msg.all
+		t.planGroup = msg.group
+		t.planVersion = msg.version
+		t.planItems = msg.planItems
+		t.planEntries = msg.planEntries
+		t.pendingID = msg.pendingID
+		t.mode = skillModePlan
+		return t, nil
 	case tea.KeyMsg:
 		if t.detail != nil {
 			var cmd tea.Cmd
@@ -997,7 +1085,8 @@ func (t *skillTab) fetchOptions() skill.FetchOptions {
 func (t *skillTab) enterAddForm() (Tab, tea.Cmd) {
 	t.form = newForm("add skill",
 		formField{key: "id", label: "id", kind: formText, validate: storage.ValidateSkillID},
-		formField{key: "source", label: "source dir/file", kind: formText, optional: true, placeholder: "/path/to/skill (or leave empty if upstream set)"},
+		formField{key: "mode", label: "storage mode", kind: formEnum, options: []string{"bundled", "external"}, value: "bundled"},
+		formField{key: "source", label: "source dir/file", kind: formText, optional: true, placeholder: "/path/to/skill (bundled only; empty if upstream set)"},
 		formField{key: "upstream", label: "upstream", kind: formText, optional: true, placeholder: "~/path, github://owner/repo/path, https://..., or skillhub://...",
 			validate: func(v string) error {
 				if strings.TrimSpace(v) == "" {
@@ -1006,7 +1095,7 @@ func (t *skillTab) enterAddForm() (Tab, tea.Cmd) {
 				_, err := skill.ValidateUpstreamAccess(v)
 				return err
 			}},
-		formField{key: "mount", label: "upstream mount", kind: formText, optional: true, placeholder: "references/<id> (default) or '.' for root",
+		formField{key: "mount", label: "upstream mount", kind: formText, optional: true, placeholder: "references/<id> (bundled) or '.' (external default)",
 			validate: func(v string) error {
 				if strings.TrimSpace(v) == "" {
 					return nil
@@ -1016,8 +1105,8 @@ func (t *skillTab) enterAddForm() (Tab, tea.Cmd) {
 			}},
 		optionalDescriptionField(""),
 		formField{key: "group", label: "group", kind: formText, optional: true, placeholder: "default"},
-		formField{key: "version", label: "version", kind: formText, optional: true, placeholder: "auto (v1 / frontmatter)"},
-		formField{key: "note", label: "release note", kind: formText, optional: true, placeholder: "optional"},
+		formField{key: "version", label: "version", kind: formText, optional: true, placeholder: "auto (bundled only)"},
+		formField{key: "note", label: "release note", kind: formText, optional: true, placeholder: "optional (bundled only)"},
 		formField{key: "force", label: "force replace", kind: formEnum, options: []string{"no", "yes"}, value: "no"},
 	)
 	t.form.SetSize(t.width, t.height)
@@ -1029,6 +1118,7 @@ func (t *skillTab) submitAdd(values map[string]string) tea.Cmd {
 	id := strings.TrimSpace(values["id"])
 	source := strings.TrimSpace(values["source"])
 	upstream := strings.TrimSpace(values["upstream"])
+	mode := strings.TrimSpace(values["mode"])
 	if source == "" && upstream == "" {
 		return warnToast("source or upstream is required")
 	}
@@ -1039,6 +1129,7 @@ func (t *skillTab) submitAdd(values map[string]string) tea.Cmd {
 	}
 	opts := skill.AddOptions{
 		ID:            id,
+		StorageMode:   mode,
 		SourceDir:     source,
 		Upstream:      upstream,
 		UpstreamMount: strings.TrimSpace(values["mount"]),
@@ -1080,6 +1171,7 @@ func (t *skillTab) enterEditForm() (Tab, tea.Cmd) {
 		optionalDescriptionField(entry.Description),
 	}
 	multiUp := len(ups) > 1
+	origMode := entry.NormalizedStorageMode()
 	if !multiUp {
 		curSrc, curMount := "", ""
 		if len(ups) == 1 {
@@ -1087,6 +1179,7 @@ func (t *skillTab) enterEditForm() (Tab, tea.Cmd) {
 			curMount = ups[0].Mount
 		}
 		fields = append(fields,
+			formField{key: "mode", label: "storage mode", kind: formEnum, options: []string{"bundled", "external"}, value: origMode},
 			formField{key: "upstream", label: "upstream", kind: formText, optional: true, value: curSrc,
 				placeholder: "~/path, github://owner/repo/path, https://..., or empty to clear",
 				validate: func(v string) error {
@@ -1112,18 +1205,19 @@ func (t *skillTab) enterEditForm() (Tab, tea.Cmd) {
 	t.form.SetSize(t.width, t.height)
 	editID := entry.ID
 	t.formSubmit = func(values map[string]string) tea.Cmd {
-		return t.submitEdit(editID, values, multiUp)
+		return t.submitEdit(editID, origMode, values, multiUp)
 	}
 	return t, nil
 }
 
-func (t *skillTab) submitEdit(id string, values map[string]string, multiUp bool) tea.Cmd {
+func (t *skillTab) submitEdit(id, origMode string, values map[string]string, multiUp bool) tea.Cmd {
 	grp := strings.TrimSpace(values["group"])
 	desc := values["description"]
 	opts := skill.EditOptions{
 		ID:          id,
 		Group:       &grp,
 		Description: &desc,
+		Fetch:       t.fetchOptions(),
 	}
 	if !multiUp {
 		upRaw := strings.TrimSpace(values["upstream"])
@@ -1133,6 +1227,10 @@ func (t *skillTab) submitEdit(id string, values map[string]string, multiUp bool)
 		opts.UpstreamSet = true
 		opts.Upstream = upRaw
 		opts.UpstreamMount = strings.TrimSpace(values["mount"])
+		if mode := strings.TrimSpace(values["mode"]); mode != "" && mode != origMode {
+			opts.StorageModeSet = true
+			opts.StorageMode = mode
+		}
 	}
 	mgrs := t.mgr
 	return func() tea.Msg {
@@ -1547,13 +1645,14 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 	if id == "" {
 		return t, warnToast("no skill selected")
 	}
-	detail, err := t.mgr.Skill.Show(id)
+	detail, err := t.mgr.Skill.ShowVersionWithFetchOptions(id, "", t.fetchOptions())
 	if err != nil {
 		return t, warnToast(err.Error())
 	}
 	lines := []string{
 		"id: " + detail.Entry.ID,
 		"group: " + detail.Entry.NormalizedGroup(),
+		"storage mode: " + detail.Entry.NormalizedStorageMode(),
 	}
 	if len(detail.ExtraGroups) > 0 {
 		lines = append(lines, "extra groups: "+strings.Join(detail.ExtraGroups, ", "))
@@ -1561,14 +1660,29 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 	if detail.DisplayVersion != "" {
 		lines = append(lines, "version: "+detail.DisplayVersion+" (active)")
 	}
-	archiveLine := fmt.Sprintf("archive: %d bytes", detail.ArchiveSize)
-	if detail.Compressed {
-		archiveLine = fmt.Sprintf("archive: %d bytes (gzip, %d bytes uncompressed)", detail.ArchiveSize, detail.UncompressedSize)
+	lines = append(lines, "description: "+detail.Entry.Description)
+	if detail.Entry.IsExternal() {
+		if up, ok := detail.Entry.ExternalUpstream(); ok {
+			if up.LastSyncedFingerprint != "" {
+				lines = append(lines, "pinned fingerprint: "+up.LastSyncedFingerprint)
+			}
+			lines = append(lines, "pinned sha256: "+up.LastSyncedSHA256)
+		}
+		lines = append(lines, fmt.Sprintf("content: %d files, %d bytes (external pointer; not in vault)", detail.Entry.ExternalFiles, detail.Entry.ExternalSize))
+		cacheStatus := "miss"
+		if detail.Cached {
+			cacheStatus = "hit"
+		}
+		if detail.CacheDir != "" {
+			lines = append(lines, fmt.Sprintf("local cache: %s (%s)", detail.CacheDir, cacheStatus))
+		}
+	} else {
+		archiveLine := fmt.Sprintf("archive: %d bytes", detail.ArchiveSize)
+		if detail.Compressed {
+			archiveLine = fmt.Sprintf("archive: %d bytes (gzip, %d bytes uncompressed)", detail.ArchiveSize, detail.UncompressedSize)
+		}
+		lines = append(lines, archiveLine)
 	}
-	lines = append(lines,
-		"description: "+detail.Entry.Description,
-		archiveLine,
-	)
 	if ups := detail.Entry.EffectiveUpstreams(); len(ups) > 0 {
 		lines = append(lines, fmt.Sprintf("upstreams (%d):", len(ups)))
 		stMap := map[string]skill.UpstreamItemCheckResult{}
@@ -1610,13 +1724,17 @@ func (t *skillTab) openDetail() (Tab, tea.Cmd) {
 			lines = append(lines, line)
 		}
 	}
-	lines = append(lines, "files:")
-	for _, e := range detail.Entries {
-		kind := "file"
-		if e.Dir {
-			kind = "dir"
+	if detail.Entry.IsExternal() && !detail.Cached {
+		lines = append(lines, "files: (not cached locally; press 'a' to apply and fetch)")
+	} else {
+		lines = append(lines, "files:")
+		for _, e := range detail.Entries {
+			kind := "file"
+			if e.Dir {
+				kind = "dir"
+			}
+			lines = append(lines, fmt.Sprintf("  %s %s (%d)", kind, e.Path, e.Size))
 		}
-		lines = append(lines, fmt.Sprintf("  %s %s (%d)", kind, e.Path, e.Size))
 	}
 	t.detail = newDetailOverlay("Skill "+id, lines)
 	t.detail.SetSize(t.width, t.height)
@@ -1627,6 +1745,9 @@ func (t *skillTab) enterVersions() (Tab, tea.Cmd) {
 	id := t.currentID()
 	if id == "" {
 		return t, warnToast("no skill selected")
+	}
+	if e := t.currentEntry(); e != nil && e.IsExternal() {
+		return t, warnToast("external skill has no archive versions (pinned via upstream)")
 	}
 	versions, active, err := t.mgr.Skill.ListVersions(id)
 	if err != nil {
@@ -2149,40 +2270,113 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 	if err != nil {
 		return t, warnToast(err.Error())
 	}
-	var (
-		items     []skill.PlanItem
-		extraInfo string
-		resolved  = version
-	)
 	switch kind {
 	case "apply":
-		entry, archive, resolvedVer, err := t.mgr.Skill.ArchiveVersion(id, version)
+		entry, err := t.mgr.Skill.Get(id)
 		if err != nil {
 			return t, warnToast(err.Error())
 		}
-		extraInfo = entry.ExtraInfo
-		resolved = resolvedVer
-		items, err = applier.PlanWithOptions(id, archive, skill.ApplyOptions{
-			ExtraInfo: extraInfo,
-			Version:   resolved,
+		if entry.IsExternal() {
+			if version != "" {
+				return t, warnToast("external skill does not support @version snapshots")
+			}
+			up, _ := entry.ExternalUpstream()
+			if cacheDir, ok := t.mgr.Skill.LookupExternalCacheDir(*entry, t.fetchOptions()); ok {
+				items, perr := applier.PlanDirWithOptions(id, cacheDir, up.LastSyncedSHA256, skill.ApplyOptions{
+					ExtraInfo: entry.ExtraInfo,
+					Version:   up.LastSyncedVersion,
+				})
+				if perr != nil {
+					return t, warnToast(perr.Error())
+				}
+				t.planKind = kind
+				t.planAll = all
+				t.planGroup = ""
+				t.planVersion = ""
+				t.planItems = items
+				t.planEntries = []skillPlanEntry{{
+					ID:         id,
+					Version:    up.LastSyncedVersion,
+					ExtraInfo:  entry.ExtraInfo,
+					IsExternal: true,
+					CacheDir:   cacheDir,
+					SHA256:     up.LastSyncedSHA256,
+					Items:      items,
+				}}
+				t.pendingID = id
+				t.mode = skillModePlan
+				return t, nil
+			}
+			// 未命中本地缓存：异步拉取外部内容再打开计划页，避免卡死 TUI 主循环。
+			mgrs := t.mgr
+			fetchOpts := t.fetchOptions()
+			return t, tea.Batch(
+				okToast("fetching external skill "+id+"..."),
+				func() tea.Msg {
+					ent, dir, cerr := mgrs.Skill.EnsureExternalCached(context.Background(), id, fetchOpts)
+					if cerr != nil {
+						return skillPlanReadyMsg{err: cerr.Error()}
+					}
+					u, _ := ent.ExternalUpstream()
+					items, perr := applier.PlanDirWithOptions(id, dir, u.LastSyncedSHA256, skill.ApplyOptions{
+						ExtraInfo: ent.ExtraInfo,
+						Version:   u.LastSyncedVersion,
+					})
+					if perr != nil {
+						return skillPlanReadyMsg{err: perr.Error()}
+					}
+					return skillPlanReadyMsg{
+						kind:      kind,
+						all:       all,
+						pendingID: id,
+						planItems: items,
+						planEntries: []skillPlanEntry{{
+							ID:         id,
+							Version:    u.LastSyncedVersion,
+							ExtraInfo:  ent.ExtraInfo,
+							IsExternal: true,
+							CacheDir:   dir,
+							SHA256:     u.LastSyncedSHA256,
+							Items:      items,
+						}},
+					}
+				},
+			)
+		}
+		_, archive, resolvedVer, err := t.mgr.Skill.ArchiveVersion(id, version)
+		if err != nil {
+			return t, warnToast(err.Error())
+		}
+		items, err := applier.PlanWithOptions(id, archive, skill.ApplyOptions{
+			ExtraInfo: entry.ExtraInfo,
+			Version:   resolvedVer,
 		})
 		if err != nil {
 			return t, warnToast(err.Error())
 		}
+		t.planKind = kind
+		t.planAll = all
+		t.planGroup = ""
+		t.planVersion = version
+		t.planItems = items
+		t.planEntries = []skillPlanEntry{{ID: id, Version: resolvedVer, ExtraInfo: entry.ExtraInfo, Items: items}}
+		t.pendingID = id
+		t.mode = skillModePlan
+		return t, nil
 	case "unapply":
-		items = applier.UnapplyPlan(id)
+		items := applier.UnapplyPlan(id)
+		t.planKind = kind
+		t.planAll = all
+		t.planGroup = ""
+		t.planVersion = version
+		t.planItems = items
+		t.planEntries = []skillPlanEntry{{ID: id, Version: version, Items: items}}
+		t.pendingID = id
+		t.mode = skillModePlan
+		return t, nil
 	default:
 		return t, warnToast("unknown plan kind")
 	}
-	t.planKind = kind
-	t.planAll = all
-	t.planGroup = ""
-	t.planVersion = version
-	t.planItems = items
-	t.planEntries = []skillPlanEntry{{ID: id, Version: resolved, ExtraInfo: extraInfo, Items: items}}
-	t.pendingID = id
-	t.mode = skillModePlan
-	return t, nil
 }
 
 func (t *skillTab) enterGroupPlan(kind string, all bool, groupName string) (Tab, tea.Cmd) {
@@ -2201,41 +2395,70 @@ func (t *skillTab) enterGroupPlan(kind string, all bool, groupName string) (Tab,
 	if err != nil {
 		return t, warnToast(err.Error())
 	}
+	// 检查整组 apply 是否有未缓存的 external skill；若有则异步准备整个组计划。
+	if kind == "apply" {
+		fetchOpts := t.fetchOptions()
+		needAsync := false
+		for _, m := range detail.Members {
+			if m.Entry.IsExternal() {
+				if _, ok := t.mgr.Skill.LookupExternalCacheDir(m.Entry, fetchOpts); !ok {
+					needAsync = true
+					break
+				}
+			}
+		}
+		if needAsync {
+			mgrs := t.mgr
+			members := append([]skill.GroupMember(nil), detail.Members...)
+			return t, tea.Batch(
+				okToast("fetching external skills in group "+groupName+"..."),
+				func() tea.Msg {
+					batchOpts := fetchOpts
+					batchOpts.Cache = skill.NewUpstreamFetchCache()
+					planEntries := make([]skillPlanEntry, 0, len(members))
+					var flatItems []skill.PlanItem
+					for _, m := range members {
+						pe, items, perr := buildTUIApplyPlanEntry(context.Background(), mgrs.Skill, applier, m.Entry, batchOpts)
+						if perr != nil {
+							return skillPlanReadyMsg{err: perr.Error()}
+						}
+						planEntries = append(planEntries, pe)
+						flatItems = append(flatItems, items...)
+					}
+					return skillPlanReadyMsg{
+						kind:        kind,
+						all:         all,
+						group:       groupName,
+						planItems:   flatItems,
+						planEntries: planEntries,
+					}
+				},
+			)
+		}
+	}
 	planEntries := make([]skillPlanEntry, 0, len(detail.Members))
 	var flatItems []skill.PlanItem
+	batchOpts := t.fetchOptions()
 	for _, m := range detail.Members {
-		var (
-			items     []skill.PlanItem
-			extraInfo string
-			resolved  string
-		)
 		switch kind {
 		case "apply":
-			entry, archive, resolvedVer, err := t.mgr.Skill.ArchiveVersion(m.Entry.ID, "")
-			if err != nil {
-				return t, warnToast(err.Error())
+			pe, items, perr := buildTUIApplyPlanEntry(context.Background(), t.mgr.Skill, applier, m.Entry, batchOpts)
+			if perr != nil {
+				return t, warnToast(perr.Error())
 			}
-			extraInfo = entry.ExtraInfo
-			resolved = resolvedVer
-			items, err = applier.PlanWithOptions(m.Entry.ID, archive, skill.ApplyOptions{
-				ExtraInfo: extraInfo,
-				Version:   resolved,
-			})
-			if err != nil {
-				return t, warnToast(err.Error())
-			}
+			planEntries = append(planEntries, pe)
+			flatItems = append(flatItems, items...)
 		case "unapply":
-			items = applier.UnapplyPlan(m.Entry.ID)
+			items := applier.UnapplyPlan(m.Entry.ID)
+			planEntries = append(planEntries, skillPlanEntry{
+				ID:        m.Entry.ID,
+				ExtraInfo: m.Entry.ExtraInfo,
+				Items:     items,
+			})
+			flatItems = append(flatItems, items...)
 		default:
 			return t, warnToast("unknown plan kind")
 		}
-		planEntries = append(planEntries, skillPlanEntry{
-			ID:        m.Entry.ID,
-			Version:   resolved,
-			ExtraInfo: extraInfo,
-			Items:     items,
-		})
-		flatItems = append(flatItems, items...)
 	}
 	t.planKind = kind
 	t.planAll = all
@@ -2246,6 +2469,49 @@ func (t *skillTab) enterGroupPlan(kind string, all bool, groupName string) (Tab,
 	t.pendingID = ""
 	t.mode = skillModePlan
 	return t, nil
+}
+
+func buildTUIApplyPlanEntry(ctx context.Context, mgr *skill.Manager, applier *skill.Applier, entry storage.SkillEntry, fetchOpts skill.FetchOptions) (skillPlanEntry, []skill.PlanItem, error) {
+	if entry.IsExternal() {
+		ent, dir, err := mgr.EnsureExternalCached(ctx, entry.ID, fetchOpts)
+		if err != nil {
+			return skillPlanEntry{}, nil, err
+		}
+		up, _ := ent.ExternalUpstream()
+		items, err := applier.PlanDirWithOptions(ent.ID, dir, up.LastSyncedSHA256, skill.ApplyOptions{
+			ExtraInfo: ent.ExtraInfo,
+			Version:   up.LastSyncedVersion,
+		})
+		if err != nil {
+			return skillPlanEntry{}, nil, err
+		}
+		return skillPlanEntry{
+			ID:         ent.ID,
+			Version:    up.LastSyncedVersion,
+			ExtraInfo:  ent.ExtraInfo,
+			IsExternal: true,
+			CacheDir:   dir,
+			SHA256:     up.LastSyncedSHA256,
+			Items:      items,
+		}, items, nil
+	}
+	ent, archive, resolvedVer, err := mgr.ArchiveVersion(entry.ID, "")
+	if err != nil {
+		return skillPlanEntry{}, nil, err
+	}
+	items, err := applier.PlanWithOptions(ent.ID, archive, skill.ApplyOptions{
+		ExtraInfo: ent.ExtraInfo,
+		Version:   resolvedVer,
+	})
+	if err != nil {
+		return skillPlanEntry{}, nil, err
+	}
+	return skillPlanEntry{
+		ID:        ent.ID,
+		Version:   resolvedVer,
+		ExtraInfo: ent.ExtraInfo,
+		Items:     items,
+	}, items, nil
 }
 
 func (t *skillTab) handlePlanKey(key string) (Tab, tea.Cmd) {
@@ -2274,6 +2540,7 @@ func (t *skillTab) executePlan() tea.Cmd {
 	scope := t.scopeOrDefault()
 	home := t.mgr.SkillHome
 	project := t.mgr.SkillProject
+	fetchOpts := t.fetchOptions()
 	return func() tea.Msg {
 		reloadTarget := func(toast string, warn bool) skillReloadMsg {
 			if group != "" {
@@ -2318,23 +2585,49 @@ func (t *skillTab) executePlan() tea.Cmd {
 			itemFailed := false
 			switch kind {
 			case "apply":
-				verArg := pe.Version
-				if group == "" {
-					verArg = planVer
-				}
-				entry, archive, targetVer, err := mgrs.Skill.ArchiveVersion(pe.ID, verArg)
-				if err != nil {
-					recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, false, "apply failed")
-					if group == "" {
-						return reloadTarget(err.Error(), true)
+				var (
+					results []skill.Result
+					err     error
+				)
+				if pe.IsExternal {
+					dir := pe.CacheDir
+					sha := pe.SHA256
+					extra := pe.ExtraInfo
+					ver := pe.Version
+					if dir == "" {
+						var ent *storage.SkillEntry
+						ent, dir, err = mgrs.Skill.EnsureExternalCached(context.Background(), pe.ID, fetchOpts)
+						if err == nil {
+							up, _ := ent.ExternalUpstream()
+							sha = up.LastSyncedSHA256
+							extra = ent.ExtraInfo
+							ver = up.LastSyncedVersion
+						}
 					}
-					failed = true
-					continue
+					if err == nil {
+						results, err = applier.ApplyDirWithOptions(pe.ID, dir, sha, skill.ApplyOptions{
+							ExtraInfo: extra,
+							Version:   ver,
+						})
+					}
+				} else {
+					verArg := pe.Version
+					if group == "" {
+						verArg = planVer
+					}
+					var (
+						entry     *storage.SkillEntry
+						archive   []byte
+						targetVer string
+					)
+					entry, archive, targetVer, err = mgrs.Skill.ArchiveVersion(pe.ID, verArg)
+					if err == nil {
+						results, err = applier.ApplyWithOptions(pe.ID, archive, skill.ApplyOptions{
+							ExtraInfo: entry.ExtraInfo,
+							Version:   targetVer,
+						})
+					}
 				}
-				results, err := applier.ApplyWithOptions(pe.ID, archive, skill.ApplyOptions{
-					ExtraInfo: entry.ExtraInfo,
-					Version:   targetVer,
-				})
 				if err != nil {
 					recordAudit(mgrs, session.AuditOpSkill, "skill:"+pe.ID, false, "apply failed")
 					if group == "" {
@@ -2677,7 +2970,22 @@ func (t *skillTab) skillLines(width int) []string {
 		} else if row, ok := t.currentGroupRow(); ok && !row.isAll && e.NormalizedGroup() != row.name {
 			name += " (from " + e.NormalizedGroup() + ")"
 		}
-		if ups := e.EffectiveUpstreams(); len(ups) > 0 {
+		if e.IsExternal() {
+			badge := " [ext]"
+			if st, ok := t.upstreamStatus[e.ID]; ok && st != nil {
+				switch st.Status {
+				case skill.UpstreamOutdated:
+					badge = " [ext ↑" + st.NextVersion + "]"
+				case skill.UpstreamUpToDate:
+					badge = " [ext =up]"
+				case skill.UpstreamMissing:
+					badge = " [ext !miss]"
+				case skill.UpstreamError:
+					badge = " [ext !err]"
+				}
+			}
+			name += badge
+		} else if ups := e.EffectiveUpstreams(); len(ups) > 0 {
 			badge := " [up]"
 			if len(ups) > 1 {
 				badge = fmt.Sprintf(" [up×%d]", len(ups))

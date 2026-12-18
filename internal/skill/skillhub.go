@@ -361,22 +361,38 @@ func resolveSkillHub(ctx context.Context, normSource string, spec storage.SkillU
 }
 
 func downloadSkillHubArchive(ctx context.Context, resolved *skillHubResolved, spec storage.SkillUpstream, opts FetchOptions) ([]byte, string, error) {
+	files, execModes, ver, err := downloadSkillHubFilesWithLimits(ctx, resolved, spec, opts, BundledFetchLimits)
+	if err != nil {
+		return nil, "", err
+	}
+	archive, err := PackFiles(files, execModes)
+	if err != nil {
+		return nil, "", fmt.Errorf("unpack SkillHub archive %q: %w", spec.Source, err)
+	}
+	return archive, ver, nil
+}
+
+func downloadSkillHubFilesWithLimits(ctx context.Context, resolved *skillHubResolved, spec storage.SkillUpstream, opts FetchOptions, limits FetchLimits) (map[string][]byte, map[string]bool, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if resolved == nil || resolved.DownloadURL == nil {
-		return nil, "", fmt.Errorf("SkillHub download URL is missing")
+		return nil, nil, "", fmt.Errorf("SkillHub download URL is missing")
+	}
+	maxTotal := limits.MaxTotalBytes
+	if maxTotal <= 0 {
+		maxTotal = MaxUncompressedArchiveBytes
 	}
 
 	authHdr, authVal, err := resolveUpstreamAuth(spec, opts)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 
 	client := newUpstreamHTTPClient(opts.HTTPClient, resolved.ResolveURL, authHdr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved.DownloadURL.String(), nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("build SkillHub download request: %w", err)
+		return nil, nil, "", fmt.Errorf("build SkillHub download request: %w", err)
 	}
 	req.Header.Set("Accept", "application/zip, application/octet-stream, */*;q=0.1")
 	// 仅在下载目标与 SkillHub registry 严格同源时附带认证头；跨源预签名 URL（S3/OSS）绝不带头。
@@ -386,36 +402,63 @@ func downloadSkillHubArchive(ctx context.Context, resolved *skillHubResolved, sp
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("download SkillHub archive %q: %w", spec.Source, err)
+		return nil, nil, "", fmt.Errorf("download SkillHub archive %q: %w", spec.Source, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("download SkillHub archive %q: HTTP %d %s", spec.Source, resp.StatusCode, resp.Status)
+		return nil, nil, "", fmt.Errorf("download SkillHub archive %q: HTTP %d %s", spec.Source, resp.StatusCode, resp.Status)
 	}
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") || strings.Contains(ct, "application/json") {
-		return nil, "", fmt.Errorf("download SkillHub archive %q: unexpected Content-Type %q (expected zip archive)", spec.Source, resp.Header.Get("Content-Type"))
+		return nil, nil, "", fmt.Errorf("download SkillHub archive %q: unexpected Content-Type %q (expected zip archive)", spec.Source, resp.Header.Get("Content-Type"))
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxUncompressedArchiveBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTotal+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("read SkillHub archive %q: %w", spec.Source, err)
+		return nil, nil, "", fmt.Errorf("read SkillHub archive %q: %w", spec.Source, err)
 	}
-	if len(body) > MaxUncompressedArchiveBytes {
-		return nil, "", errUncompressedTooLarge(int64(len(body)))
+	if int64(len(body)) > maxTotal {
+		return nil, nil, "", errLimitExceeded(maxTotal, int64(len(body)), "")
 	}
 
-	archive, err := packDownloadedBytes(body, ct)
+	files, execModes, err := extractDownloadedFilesWithLimits(body, ct, limits)
 	if err != nil {
-		return nil, "", fmt.Errorf("unpack SkillHub archive %q: %w", spec.Source, err)
+		return nil, nil, "", fmt.Errorf("unpack SkillHub archive %q: %w", spec.Source, err)
 	}
 
 	ver := resolved.Version
 	if ver == "" {
 		ver = strings.TrimSpace(resp.Header.Get("X-Skill-Version"))
 	}
-	return archive, ver, nil
+	return files, execModes, ver, nil
+}
+
+// withSkillHubPinnedVersion 将不带 @version 的 SkillHub URI 绑定到指定版本（已显式带 @version 时保持原样）。
+func withSkillHubPinnedVersion(rawSource, version string) string {
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		return rawSource
+	}
+	u, err := url.Parse(rawSource)
+	if err != nil {
+		return rawSource
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "http" || scheme == "https" {
+		q := u.Query()
+		if q.Get("version") != "" {
+			return rawSource
+		}
+		q.Set("version", ver)
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 2 || strings.Contains(parts[1], "@") {
+		return rawSource
+	}
+	return rawSource + "@" + ver
 }
 
 // packDownloadedBytes 按响应内容特征将下载字节归一化为确定性 ustar tar.gz：
@@ -423,20 +466,31 @@ func downloadSkillHubArchive(ctx context.Context, resolved *skillHubResolved, sp
 //   - gzip tar（1f 8b 魔数）走白名单校验后重打确定性 tar.gz；
 //   - 其余按单文件 SKILL.md 打包。
 func packDownloadedBytes(body []byte, lowerContentType string) ([]byte, error) {
+	files, execModes, err := extractDownloadedFilesWithLimits(body, lowerContentType, BundledFetchLimits)
+	if err != nil {
+		return nil, err
+	}
+	return PackFiles(files, execModes)
+}
+
+func extractDownloadedFilesWithLimits(body []byte, lowerContentType string, limits FetchLimits) (map[string][]byte, map[string]bool, error) {
 	if strings.Contains(lowerContentType, "application/zip") ||
 		strings.Contains(lowerContentType, "application/x-zip") ||
 		isZipArchive(body) {
-		return PackZipBytes(body)
+		return extractZipFilesWithLimits(body, limits)
 	}
 	if isGzipArchive(body) {
-		if _, err := Inspect(body); err != nil {
-			return nil, err
+		if limits.MaxTotalBytes <= MaxUncompressedArchiveBytes {
+			if _, err := Inspect(body); err != nil {
+				return nil, nil, err
+			}
+			_, files, execModes, err := ReadArchiveFilesWithModes(body)
+			if err != nil {
+				return nil, nil, err
+			}
+			return files, execModes, nil
 		}
-		_, files, execModes, err := ReadArchiveFilesWithModes(body)
-		if err != nil {
-			return nil, err
-		}
-		return PackFiles(files, execModes)
+		return extractGzipTarFilesWithLimits(body, limits)
 	}
-	return PackSingleSkillMD(body)
+	return map[string][]byte{SkillFileName: body}, map[string]bool{}, nil
 }

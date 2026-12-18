@@ -99,6 +99,8 @@ type FetchOptions struct {
 	Cache *UpstreamFetchCache
 	// GitHubAPIBase 覆写 GitHub REST API 基础地址（默认 https://api.github.com，供测试注入）。
 	GitHubAPIBase string
+	// CacheDir 覆写 external 指针型 skill 的本机内容寻址缓存根目录（空值回落默认 XDG cache 目录）。
+	CacheDir string
 }
 
 // CheckOptions 控制 CheckUpstreamWithOptions 的检查行为。
@@ -138,8 +140,10 @@ type UpstreamItemCheckResult struct {
 	Diff                  ArchiveDiff    `json:"diff,omitempty"`
 	Error                 string         `json:"error,omitempty"`
 
-	fetchedFiles map[string][]byte
-	fetchedExec  map[string]bool
+	fetchedFiles      map[string][]byte
+	fetchedExec       map[string]bool
+	fetchedFileCount  int
+	fetchedTotalBytes int64
 }
 
 // UpstreamCheckResult 描述对一条 skill（含其 0~N 个上游）的汇总对账结果。
@@ -491,8 +495,15 @@ func finalizeFetchedUpstream(parentID, normSource string, normSpec storage.Skill
 }
 
 func fetchUpstreamHTTP(ctx context.Context, rawURL string, spec storage.SkillUpstream, opts FetchOptions) ([]byte, string, string, error) {
+	return fetchUpstreamHTTPWithLimit(ctx, rawURL, spec, opts, MaxUncompressedArchiveBytes)
+}
+
+func fetchUpstreamHTTPWithLimit(ctx context.Context, rawURL string, spec storage.SkillUpstream, opts FetchOptions, maxBytes int64) ([]byte, string, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxUncompressedArchiveBytes
 	}
 	targetURL, err := url.Parse(rawURL)
 	if err != nil {
@@ -528,14 +539,144 @@ func fetchUpstreamHTTP(ctx context.Context, rawURL string, spec storage.SkillUps
 		return nil, "", "", fmt.Errorf("fetch upstream %q: unexpected Content-Type %q (expected Markdown/text or zip archive)", rawURL, resp.Header.Get("Content-Type"))
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxUncompressedArchiveBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, "", "", fmt.Errorf("read upstream %q: %w", rawURL, err)
 	}
-	if len(body) > MaxUncompressedArchiveBytes {
-		return nil, "", "", errUncompressedTooLarge(int64(len(body)))
+	if int64(len(body)) > maxBytes {
+		return nil, "", "", errLimitExceeded(maxBytes, int64(len(body)), "")
 	}
 	return body, ct, strings.TrimSpace(resp.Header.Get("X-Skill-Version")), nil
+}
+
+// FetchExternalTree 从远端单根上游拉取原始文件树（使用 ExternalFetchLimits，不经 ustar tar.gz 打包），
+// 执行路径/symlink/SKILL.md frontmatter name==id 安全校验并返回计算好的 SubtreeSHA256 与远端指纹。
+func FetchExternalTree(ctx context.Context, id string, spec storage.SkillUpstream, opts FetchOptions) (*FetchedTree, error) {
+	return fetchExternalTree(ctx, id, spec, opts, false)
+}
+
+// FetchExternalTreePinned 按 spec 中已锁定的指纹/版本拉取远端文件树并强校验内容 SubtreeSHA256 一致（fail-closed）：
+//   - GitHub：直接按 LastSyncedFingerprint（40 位 commit SHA）拉取，跳过 /commits/<ref> 查询；
+//   - SkillHub：按 LastSyncedVersion 重新 resolve 并校验 Fingerprint 与 SubtreeSHA256；
+//   - HTTP(S)：拉取并校验 SubtreeSHA256（若上游已原地变化则 fail-closed 报错）。
+func FetchExternalTreePinned(ctx context.Context, id string, spec storage.SkillUpstream, opts FetchOptions) (*FetchedTree, error) {
+	return fetchExternalTree(ctx, id, spec, opts, true)
+}
+
+func fetchExternalTree(ctx context.Context, id string, spec storage.SkillUpstream, opts FetchOptions, pinned bool) (*FetchedTree, error) {
+	if err := storage.ValidateSkillID(id); err != nil {
+		return nil, err
+	}
+	normSpec, err := storage.NormalizeSkillUpstream(spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateExternalEntryUpstream(id, normSpec); err != nil {
+		return nil, err
+	}
+	normSource, err := ValidateUpstreamAccess(normSpec.Source)
+	if err != nil {
+		return nil, err
+	}
+	if pinned && normSpec.LastSyncedSHA256 == "" {
+		return nil, fmt.Errorf("external skill %q is missing pinned last_synced_sha256", id)
+	}
+
+	var (
+		files       map[string][]byte
+		execModes   map[string]bool
+		headerVer   string
+		fingerprint string
+	)
+	switch ClassifyUpstream(normSource) {
+	case UpstreamKindGitHub:
+		ghRef, err := parseGitHubUpstream(normSource)
+		if err != nil {
+			return nil, err
+		}
+		var sha string
+		if pinned {
+			sha = strings.ToLower(strings.TrimSpace(normSpec.LastSyncedFingerprint))
+			if !validGitHubSHARE.MatchString(sha) {
+				return nil, fmt.Errorf("external GitHub skill %q has invalid pinned commit SHA %q", id, normSpec.LastSyncedFingerprint)
+			}
+		} else {
+			sha, err = resolveGitHubCommitSHA(ctx, ghRef, normSpec, opts)
+			if err != nil {
+				return nil, err
+			}
+		}
+		files, execModes, err = fetchGitHubFilesAtSHA(ctx, ghRef, sha, normSpec, opts, ExternalFetchLimits)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint = sha
+	case UpstreamKindSkillHub:
+		resolveSource := normSource
+		if pinned && normSpec.LastSyncedVersion != "" {
+			resolveSource = withSkillHubPinnedVersion(normSource, normSpec.LastSyncedVersion)
+		}
+		resolved, err := resolveSkillHub(ctx, resolveSource, normSpec, opts)
+		if err != nil {
+			return nil, err
+		}
+		if pinned && normSpec.LastSyncedFingerprint != "" && resolved.Fingerprint != "" && resolved.Fingerprint != normSpec.LastSyncedFingerprint {
+			return nil, fmt.Errorf("external SkillHub skill %q fingerprint mismatch (got %q, pinned %q); run 'senv skill pull %s' to review and update the pin",
+				id, resolved.Fingerprint, normSpec.LastSyncedFingerprint, id)
+		}
+		files, execModes, headerVer, err = downloadSkillHubFilesWithLimits(ctx, resolved, normSpec, opts, ExternalFetchLimits)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint = resolved.Fingerprint
+	case UpstreamKindHTTP:
+		body, ct, hdrVer, err := fetchUpstreamHTTPWithLimit(ctx, normSource, normSpec, opts, MaxExternalSkillBytes)
+		if err != nil {
+			return nil, err
+		}
+		headerVer = hdrVer
+		files, execModes, err = extractDownloadedFilesWithLimits(body, ct, ExternalFetchLimits)
+		if err != nil {
+			return nil, fmt.Errorf("unpack upstream %q: %w", normSource, err)
+		}
+	default:
+		return nil, fmt.Errorf("external skill %q upstream %q must be a remote source (github://, skillhub://, or http(s)://)", id, spec.Source)
+	}
+
+	fileCount, totalBytes, skillMD, err := ValidateFetchedTree(id, files, execModes, true)
+	if err != nil {
+		return nil, fmt.Errorf("validate upstream %q: %w", normSource, err)
+	}
+
+	subtreeSHA := SubtreeHash(files, execModes)
+	if pinned && subtreeSHA != normSpec.LastSyncedSHA256 {
+		return nil, fmt.Errorf("external skill %q content digest mismatch (got %s, pinned %s); upstream content changed — run 'senv skill pull %s' to update the pin",
+			id, subtreeSHA, normSpec.LastSyncedSHA256, id)
+	}
+
+	ver := ParseVersion(skillMD)
+	if ver != "" {
+		if normVer, verr := storage.ValidateSkillVersion(ver); verr == nil {
+			ver = normVer
+		} else {
+			ver = ""
+		}
+	}
+	if ver == "" && headerVer != "" {
+		if normVer, verr := storage.ValidateSkillVersion(headerVer); verr == nil {
+			ver = normVer
+		}
+	}
+
+	return &FetchedTree{
+		Files:         files,
+		ExecModes:     execModes,
+		SubtreeSHA256: subtreeSHA,
+		Version:       ver,
+		Fingerprint:   fingerprint,
+		FileCount:     fileCount,
+		TotalBytes:    totalBytes,
+	}, nil
 }
 
 type skillVaultRefGetter struct {
@@ -694,12 +835,19 @@ func (m *Manager) CheckUpstream(ctx context.Context, id string, opts FetchOption
 	return m.CheckUpstreamWithOptions(ctx, id, CheckOptions{Fetch: opts})
 }
 
-// CheckUpstreamWithOptions 只读检查单条 skill 的全部或指定上游与当前 vault 活跃版的差异。
+// CheckUpstreamWithOptions 只读检查单条 skill 的全部或指定上游与当前 vault 活跃版（或 external 锁定指纹）的差异。
 func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts CheckOptions) (*UpstreamCheckResult, error) {
 	if err := storage.ValidateSkillID(id); err != nil {
 		return nil, err
 	}
-	entry, currentArchive, curVer, err := m.ArchiveVersion(id, "")
+	entry, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if entry.IsExternal() {
+		return m.checkExternalUpstream(ctx, entry, opts)
+	}
+	_, currentArchive, curVer, err := m.ArchiveVersion(id, "")
 	if err != nil {
 		return nil, err
 	}
@@ -978,6 +1126,14 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 		if !ok {
 			return fmt.Errorf("skill %q not found", id)
 		}
+		if existing.IsExternal() {
+			res, perr := locked.pullExternalLocked(index, existing, check, actionable, opts)
+			if perr != nil {
+				return perr
+			}
+			pullRes = res
+			return nil
+		}
 		updatedUpstreams := existing.EffectiveUpstreams()
 		if len(updatedUpstreams) == 0 {
 			return fmt.Errorf("skill %q has no upstreams configured", id)
@@ -1124,4 +1280,267 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 		return nil, err
 	}
 	return pullRes, nil
+}
+
+func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.SkillEntry, opts CheckOptions) (*UpstreamCheckResult, error) {
+	spec, ok := entry.ExternalUpstream()
+	if !ok {
+		return nil, fmt.Errorf("external skill %q is missing its root upstream", entry.ID)
+	}
+	if len(opts.Upstreams) > 0 {
+		if _, err := filterSkillUpstreams([]storage.SkillUpstream{spec}, opts.Upstreams); err != nil {
+			return nil, fmt.Errorf("skill %q: %w", entry.ID, err)
+		}
+	}
+	res := &UpstreamCheckResult{
+		ID:             entry.ID,
+		Group:          entry.NormalizedGroup(),
+		Upstream:       spec.Source,
+		CurrentVersion: spec.LastSyncedVersion,
+		CurrentSHA256:  spec.LastSyncedSHA256,
+	}
+	item := UpstreamItemCheckResult{
+		Name:                  spec.Name,
+		Source:                spec.Source,
+		Mount:                 spec.Mount,
+		Auth:                  spec.Auth,
+		CurrentSHA256:         spec.LastSyncedSHA256,
+		LastSyncedSHA:         spec.LastSyncedSHA256,
+		LastSyncedFingerprint: spec.LastSyncedFingerprint,
+	}
+
+	fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
+	var (
+		tree     *FetchedTree
+		fetchErr error
+	)
+	switch ClassifyUpstream(spec.Source) {
+	case UpstreamKindGitHub:
+		normSpec, normErr := storage.NormalizeSkillUpstream(spec)
+		if normErr != nil {
+			fetchErr = normErr
+		} else if normSource, accErr := ValidateUpstreamAccess(normSpec.Source); accErr != nil {
+			fetchErr = accErr
+		} else if ghRef, parseErr := parseGitHubUpstream(normSource); parseErr != nil {
+			fetchErr = parseErr
+		} else if remoteSHA, shaErr := resolveGitHubCommitSHA(ctx, ghRef, normSpec, fetchOpts); shaErr != nil {
+			fetchErr = shaErr
+		} else if remoteSHA != "" && spec.LastSyncedFingerprint != "" && strings.EqualFold(remoteSHA, spec.LastSyncedFingerprint) {
+			item.Status = UpstreamUpToDate
+			item.UpstreamVersion = spec.LastSyncedVersion
+			item.UpstreamFingerprint = remoteSHA
+			item.UpstreamSHA256 = spec.LastSyncedSHA256
+			res.Upstreams = []UpstreamItemCheckResult{item}
+			res.Status = UpstreamUpToDate
+			res.UpstreamVersion = item.UpstreamVersion
+			res.UpstreamSHA256 = item.UpstreamSHA256
+			return res, nil
+		} else {
+			files, execModes, dlErr := fetchGitHubFilesAtSHA(ctx, ghRef, remoteSHA, normSpec, fetchOpts, ExternalFetchLimits)
+			if dlErr != nil {
+				fetchErr = dlErr
+			} else {
+				fc, tb, skillMD, valErr := ValidateFetchedTree(entry.ID, files, execModes, true)
+				if valErr != nil {
+					fetchErr = fmt.Errorf("validate upstream %q: %w", normSource, valErr)
+				} else {
+					ver := ParseVersion(skillMD)
+					if ver != "" {
+						if nv, verr := storage.ValidateSkillVersion(ver); verr == nil {
+							ver = nv
+						} else {
+							ver = ""
+						}
+					}
+					tree = &FetchedTree{
+						Files:         files,
+						ExecModes:     execModes,
+						SubtreeSHA256: SubtreeHash(files, execModes),
+						Version:       ver,
+						Fingerprint:   remoteSHA,
+						FileCount:     fc,
+						TotalBytes:    tb,
+					}
+				}
+			}
+		}
+	case UpstreamKindSkillHub:
+		normSpec, normErr := storage.NormalizeSkillUpstream(spec)
+		if normErr != nil {
+			fetchErr = normErr
+		} else if normSource, accErr := ValidateUpstreamAccess(normSpec.Source); accErr != nil {
+			fetchErr = accErr
+		} else if resolved, resErr := resolveSkillHub(ctx, normSource, normSpec, fetchOpts); resErr != nil {
+			fetchErr = resErr
+		} else if resolved.Fingerprint != "" && spec.LastSyncedFingerprint != "" && resolved.Fingerprint == spec.LastSyncedFingerprint {
+			item.Status = UpstreamUpToDate
+			item.UpstreamVersion = resolved.Version
+			item.UpstreamFingerprint = resolved.Fingerprint
+			item.UpstreamSHA256 = spec.LastSyncedSHA256
+			res.Upstreams = []UpstreamItemCheckResult{item}
+			res.Status = UpstreamUpToDate
+			res.UpstreamVersion = item.UpstreamVersion
+			res.UpstreamSHA256 = item.UpstreamSHA256
+			return res, nil
+		} else {
+			files, execModes, hdrVer, dlErr := downloadSkillHubFilesWithLimits(ctx, resolved, normSpec, fetchOpts, ExternalFetchLimits)
+			if dlErr != nil {
+				fetchErr = dlErr
+			} else {
+				fc, tb, skillMD, valErr := ValidateFetchedTree(entry.ID, files, execModes, true)
+				if valErr != nil {
+					fetchErr = fmt.Errorf("validate upstream %q: %w", normSource, valErr)
+				} else {
+					ver := ParseVersion(skillMD)
+					if ver != "" {
+						if nv, verr := storage.ValidateSkillVersion(ver); verr == nil {
+							ver = nv
+						} else {
+							ver = ""
+						}
+					}
+					if ver == "" && hdrVer != "" {
+						if nv, verr := storage.ValidateSkillVersion(hdrVer); verr == nil {
+							ver = nv
+						}
+					}
+					tree = &FetchedTree{
+						Files:         files,
+						ExecModes:     execModes,
+						SubtreeSHA256: SubtreeHash(files, execModes),
+						Version:       ver,
+						Fingerprint:   resolved.Fingerprint,
+						FileCount:     fc,
+						TotalBytes:    tb,
+					}
+				}
+			}
+		}
+	default:
+		tree, fetchErr = FetchExternalTree(ctx, entry.ID, spec, fetchOpts)
+	}
+
+	if fetchErr != nil {
+		if errors.Is(fetchErr, ErrUpstreamMissing) {
+			item.Status = UpstreamMissing
+		} else {
+			item.Status = UpstreamError
+		}
+		item.Error = fetchErr.Error()
+		res.Upstreams = []UpstreamItemCheckResult{item}
+		res.Status, res.Error = aggregateUpstreamStatus(res.Upstreams)
+		return res, nil
+	}
+
+	item.UpstreamVersion = tree.Version
+	item.UpstreamFingerprint = tree.Fingerprint
+	item.UpstreamSHA256 = tree.SubtreeSHA256
+	item.fetchedFiles = tree.Files
+	item.fetchedExec = tree.ExecModes
+	item.fetchedFileCount = tree.FileCount
+	item.fetchedTotalBytes = tree.TotalBytes
+
+	if tree.SubtreeSHA256 == spec.LastSyncedSHA256 {
+		item.Status = UpstreamUpToDate
+	} else {
+		item.Status = UpstreamOutdated
+		// 若旧版本已在本机缓存，则计算精准文件变更摘要（不因无缓存而报错）。
+		if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil {
+			if oldDir, ok := LookupExternalCache(cacheDir, spec.LastSyncedSHA256); ok {
+				if oldFiles, oldExec, _, _, rerr := ReadDirTree(oldDir, ExternalFetchLimits); rerr == nil {
+					_, diff := DiffFileMaps(oldFiles, tree.Files, oldExec, tree.ExecModes, storage.SkillUpstreamRootMount)
+					item.Diff = diff
+					res.Diff = diff
+				}
+			}
+		}
+	}
+
+	res.Upstreams = []UpstreamItemCheckResult{item}
+	res.Status, res.Error = aggregateUpstreamStatus(res.Upstreams)
+	res.UpstreamVersion = item.UpstreamVersion
+	res.UpstreamSHA256 = item.UpstreamSHA256
+	if item.Status == UpstreamOutdated {
+		if item.UpstreamVersion != "" {
+			res.NextVersion = item.UpstreamVersion
+		} else if len(item.UpstreamFingerprint) >= 7 {
+			res.NextVersion = item.UpstreamFingerprint[:7]
+		}
+	}
+	return res, nil
+}
+
+func (m *Manager) pullExternalLocked(index *storage.SkillIndex, existing storage.SkillEntry, check *UpstreamCheckResult, actionable []UpstreamItemCheckResult, opts PullOptions) (*UpstreamPullResult, error) {
+	if len(actionable) == 0 {
+		return &UpstreamPullResult{
+			ID:              existing.ID,
+			Group:           existing.NormalizedGroup(),
+			Upstream:        check.Upstream,
+			Updated:         false,
+			PreviousVersion: check.CurrentVersion,
+			NewVersion:      check.CurrentVersion,
+			Entry:           &existing,
+		}, nil
+	}
+	item := actionable[0]
+	ups := existing.EffectiveUpstreams()
+	if len(ups) != 1 {
+		return nil, fmt.Errorf("external skill %q is missing its root upstream", existing.ID)
+	}
+	if opts.Version != "" {
+		return nil, fmt.Errorf("external skill %q does not support explicit --version snapshots (pin is tracked via upstream fingerprint)", existing.ID)
+	}
+	key, err := m.cryptoKey()
+	if err != nil {
+		return nil, err
+	}
+
+	fetchOpts := m.withDefaultFetchOptions(opts.Fetch)
+	if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil && len(item.fetchedFiles) > 0 {
+		_, _ = WriteExternalCache(cacheDir, existing.ID, item.UpstreamSHA256, item.fetchedFiles, item.fetchedExec)
+	}
+
+	fileCount := item.fetchedFileCount
+	totalBytes := item.fetchedTotalBytes
+	if fileCount == 0 && len(item.fetchedFiles) > 0 {
+		fileCount = len(item.fetchedFiles)
+		for _, b := range item.fetchedFiles {
+			totalBytes += int64(len(b))
+		}
+	}
+
+	prevVer := ups[0].LastSyncedVersion
+	if prevVer == "" && len(ups[0].LastSyncedFingerprint) >= 7 {
+		prevVer = ups[0].LastSyncedFingerprint[:7]
+	}
+	newVer := item.UpstreamVersion
+	if newVer == "" && len(item.UpstreamFingerprint) >= 7 {
+		newVer = item.UpstreamFingerprint[:7]
+	}
+
+	ups[0].LastSyncedSHA256 = item.UpstreamSHA256
+	ups[0].LastSyncedVersion = item.UpstreamVersion
+	ups[0].LastSyncedFingerprint = item.UpstreamFingerprint
+
+	updated := existing
+	updated.Upstreams = ups
+	updated.ExternalFiles = fileCount
+	updated.ExternalSize = totalBytes
+	updated.UpdatedAt = time.Now()
+	index.Skills[existing.ID] = updated
+	if err := m.storage.SaveSkillIndexWithKey(index, key); err != nil {
+		return nil, fmt.Errorf("failed to save skill index: %w", err)
+	}
+
+	return &UpstreamPullResult{
+		ID:               updated.ID,
+		Group:            updated.NormalizedGroup(),
+		Upstream:         ups[0].Source,
+		Updated:          true,
+		PreviousVersion:  prevVer,
+		NewVersion:       newVer,
+		Diff:             item.Diff,
+		UpdatedUpstreams: []string{ups[0].Name},
+		Entry:            &updated,
+	}, nil
 }
