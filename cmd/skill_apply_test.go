@@ -650,3 +650,76 @@ func TestSkillApplyAndUnapplyCustomMultiGroups(t *testing.T) {
 		t.Fatalf("group unapply failed: alpha=%v gamma=%v", pathExists(alphaAgents), pathExists(gammaAgents))
 	}
 }
+
+func TestSkillApplyAdoptFlag(t *testing.T) {
+	newAuditTestProject(t)
+	resetSkillFlags(t)
+	resetSkillApplyFlags(t)
+	addTestSkill(t, "demo")
+
+	agentsTarget, claudeTarget := skillTargets(t, "demo")
+	// agents: 无 .senv-owned 的普通目录（模拟旧 dotf 落盘）
+	if err := os.MkdirAll(agentsTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsTarget, "legacy.txt"), []byte("old-dotf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// claude: 符号链接（即使 --adopt 仍必须 skip-conflict）
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(claudeTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, claudeTarget); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 不带 --adopt 时两处均 skip-conflict
+	skillApplyYes = true
+	c, out, errOut := applyCmdWithBuffers()
+	if err := skillApplyCmd.RunE(c, []string{"demo"}); err != nil {
+		t.Fatalf("apply without --adopt: %v", err)
+	}
+	if !strings.Contains(out.String(), "[skip-conflict]") || !strings.Contains(errOut.String(), "has no .senv-owned") {
+		t.Fatalf("expected skip-conflict without --adopt: out=%q err=%q", out.String(), errOut.String())
+	}
+	if pathExists(filepath.Join(agentsTarget, ".senv-owned")) {
+		t.Fatal("without --adopt must not adopt unmanaged directory")
+	}
+
+	// 2. --adopt --dry-run 预览 backup+overwrite 与 skip-conflict，不写盘
+	skillApplyAdopt = true
+	skillApplyDryRun = true
+	c, out, errOut = applyCmdWithBuffers()
+	if err := skillApplyCmd.RunE(c, []string{"demo"}); err != nil {
+		t.Fatalf("apply --adopt --dry-run: %v", err)
+	}
+	if !strings.Contains(out.String(), "[backup+overwrite] demo -> "+agentsTarget) ||
+		!strings.Contains(out.String(), "[skip-conflict] demo -> "+claudeTarget) {
+		t.Fatalf("unexpected dry-run plan: out=%q err=%q", out.String(), errOut.String())
+	}
+	if pathExists(filepath.Join(agentsTarget, ".senv-owned")) {
+		t.Fatal("--dry-run must not write")
+	}
+
+	// 3. --adopt --yes 备份并接管普通目录，符号链接仍保持不变
+	skillApplyDryRun = false
+	skillApplyYes = true
+	c, out, errOut = applyCmdWithBuffers()
+	if err := skillApplyCmd.RunE(c, []string{"demo"}); err != nil {
+		t.Fatalf("apply --adopt --yes: %v\nout=%s\nerr=%s", err, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "old tree backed up at") {
+		t.Fatalf("expected backup path in output: %q", out.String())
+	}
+	if !pathExists(filepath.Join(agentsTarget, ".senv-owned")) || !pathExists(filepath.Join(agentsTarget, "SKILL.md")) {
+		t.Fatal("adopted directory missing .senv-owned or SKILL.md")
+	}
+	if pathExists(filepath.Join(agentsTarget, "legacy.txt")) {
+		t.Fatal("legacy file should have moved to backup")
+	}
+	fi, err := os.Lstat(claudeTarget)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink must remain untouched under --adopt: fi=%v err=%v", fi, err)
+	}
+}

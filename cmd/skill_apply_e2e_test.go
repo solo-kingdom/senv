@@ -126,7 +126,7 @@ func resetSkillApplyFlags(t *testing.T) {
 	t.Helper()
 	reset := func() {
 		skillApplyGroups, skillApplyDefault, skillApplyAll, skillApplyDryRun, skillApplyYes = nil, false, false, false, false
-		skillApplyScope, skillApplyDir, skillApplyForceScope = "", "", false
+		skillApplyScope, skillApplyDir, skillApplyForceScope, skillApplyAdopt = "", "", false, false
 		skillApplyTargets = nil
 	}
 	reset()

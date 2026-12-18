@@ -31,11 +31,15 @@ TBD - created by archiving change senv-skills-config-apply-e2e. Update Purpose a
 
 ### Requirement: 冲突与托管目录
 
-目标是符号链接、非目录，或目录内没有普通文件 `.senv-owned` 时，`apply` MUST 跳过该根并输出 warning，MUST NOT 修改或替换它，其它根继续，命令不因此失败。带 `.senv-owned` 且内容（排除 `.senv-owned`）与归档一致时 MUST skip。带 `.senv-owned` 且内容不同时 MUST 先把旧树移到 skills 根之外的 `$HOME/.local/state/senv/skill-apply/backups/<id>.senv-backup-<时间>`，再换入新树。
+目标是符号链接、非目录，或（未开启 `--adopt` 时）目录内没有普通文件 `.senv-owned` 时，`apply` MUST 跳过该根并输出 warning，MUST NOT 修改或替换它，其它根继续，命令不因此失败。当显式传入 `--adopt` 且目标为无 `.senv-owned` 的普通目录时，`apply` SHALL 将其规划为 `backup+overwrite`，先将旧树完整移至 `$HOME/.local/state/senv/skill-apply/backups/<id>.senv-backup-<时间>`，再原子换入新树并写入 `.senv-owned`；即使开启 `--adopt`，符号链接（目标或任一父目录）与非目录目标仍 MUST 保持 `skip-conflict`。带 `.senv-owned` 且内容（排除 `.senv-owned`）与归档一致时 MUST skip。带 `.senv-owned` 且内容不同时 MUST 先把旧树移到 skills 根之外的 `$HOME/.local/state/senv/skill-apply/backups/<id>.senv-backup-<时间>`，再换入新树。
 
 #### Scenario: 软链与手写目录
-- **WHEN** `.agents/skills/demo` 是符号链接，`.claude/skills/demo` 是无标记目录
+- **WHEN** 未传 `--adopt`，且 `.agents/skills/demo` 是符号链接，`.claude/skills/demo` 是无标记目录
 - **THEN** 两处均不变，stderr 有两条 `warning: skipped`，退出码为 0
+
+#### Scenario: `--adopt` 备份接管普通非托管目录并继续拒绝软链
+- **WHEN** 传入 `--adopt --yes`，且 `.agents/skills/demo` 是无 `.senv-owned` 的普通目录，`.claude/skills/demo` 是符号链接
+- **THEN** `.agents/skills/demo` 旧目录完整备份至 `$HOME/.local/state/senv/skill-apply/backups/` 后被替换为新树并写入 `.senv-owned`；`.claude/skills/demo` 符号链接保持不变并输出 `warning: skipped`
 
 #### Scenario: 托管目录被改动
 - **WHEN** 托管目录里的文件被本地修改后再次 apply

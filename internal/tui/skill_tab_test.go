@@ -810,3 +810,47 @@ func TestSkillTabCustomGroupsMembersAndBatchApply(t *testing.T) {
 		t.Fatalf("work should be deleted while skills kept: groups=%+v entries=%d", tab.groups, len(tab.entries))
 	}
 }
+
+func TestSkillTabFilterMatchesEffectiveUpstreams(t *testing.T) {
+	tab, _ := newSkillTestTab(t)
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{
+		ID:          "gh-demo",
+		SourceDir:   writeSkillDir(t, "gh-demo"),
+		Group:       "public",
+		Description: "demo desc",
+	}); err != nil {
+		t.Fatalf("Add gh-demo: %v", err)
+	}
+	if _, err := tab.mgr.Skill.AddUpstream("gh-demo", storage.SkillUpstream{
+		Name:   "solo",
+		Source: "github://sunzhenkai/solo-skills/skills/gh-demo",
+		Mount:  storage.SkillUpstreamRootMount,
+	}); err != nil {
+		t.Fatalf("AddUpstream: %v", err)
+	}
+	if _, err := tab.mgr.Skill.Add(skill.AddOptions{
+		ID:          "other",
+		SourceDir:   writeSkillDir(t, "other"),
+		Group:       "public",
+		Description: "unrelated",
+	}); err != nil {
+		t.Fatalf("Add other: %v", err)
+	}
+
+	tab = loadSkillTab(t, tab)
+	// 确认旧字段 e.Upstream 为空，过滤必须依赖 EffectiveUpstreams()
+	for _, e := range tab.entries {
+		if e.ID == "gh-demo" && e.Upstream != "" {
+			t.Fatalf("expected normalized entry.Upstream to be empty, got %q", e.Upstream)
+		}
+	}
+
+	tab = skillKey(t, tab, "/")
+	for _, ch := range "solo-skills" {
+		tab = skillKey(t, tab, string(ch))
+	}
+	vis := tab.visibleEntries()
+	if len(vis) != 1 || vis[0].ID != "gh-demo" {
+		t.Fatalf("filter by github upstream source got %+v, want [gh-demo]", vis)
+	}
+}

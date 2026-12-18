@@ -68,12 +68,16 @@ var skillUpstreamAddCmd = &cobra.Command{
 
 Supported sources:
   - Local directory or single Markdown file (~/... or /...)
+  - GitHub repository or subdirectory:
+      github://<owner>/<repo>[/<subpath>][@<ref>]
+      https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]
   - HTTP(S) URL (Markdown/text, zip archive, or SkillHub resolve endpoint)
   - SkillHub URI: skillhub[+http|+https]://<host>/<namespace>/<slug>[@version]
 
-For private SkillHub or authenticated HTTP upstreams, pass --auth with a secret
+For private SkillHub, GitHub, or authenticated HTTP upstreams, pass --auth with a secret
 reference ({{env:group:key}}, {{text:group:key}}, or env:VAR_NAME; plaintext tokens
-are rejected). Authorization headers are never forwarded across origins (e.g. S3).
+are rejected). For GitHub upstreams without --auth, GITHUB_TOKEN / GH_TOKEN is used
+automatically if present. Authorization headers are never forwarded across origins (e.g. S3 / codeload).
 
 Mount defaults to references/<name> (reference skill mode). Pass --mount . for a
 single root-replacing mirror (cannot be combined with other upstreams). Pass --pull
@@ -101,7 +105,7 @@ var skillCheckUpstreamCmd = &cobra.Command{
 	Use:   "check-upstream [id ...] [--group <group> | --all]",
 	Short: "Check whether skills in the vault have drifted from their configured upstreams",
 	Long: `Compare each selected skill's active vault archive against its configured upstream
-sources (local directory/file paths or HTTP(S) skill.md URLs).
+sources (local directory/file paths, GitHub repositories/subdirectories, HTTP(S) URLs, or SkillHub).
 
 When no selector is given, all skills with at least one upstream configured are
 checked. Local paths missing on this machine are reported as 'missing' rather than
@@ -115,8 +119,8 @@ is outdated, conflicted, or fails to check.`,
 var skillPullCmd = &cobra.Command{
 	Use:   "pull [id ...] | --group <group> | --all",
 	Short: "Pull updates from configured skill upstreams into the vault",
-	Long: `Fetch configured upstream sources (local directory/file or HTTP(S) skill.md) and
-commit changed skills as new version snapshots in the vault.
+	Long: `Fetch configured upstream sources (local directory/file, GitHub repository/subdirectory,
+HTTP(S) URL, or SkillHub) and commit changed skills as new version snapshots in the vault.
 
 Reference upstreams (mounted under references/<name> or a custom relative path)
 replace only their own subtree, preserving the parent skill's root SKILL.md,
@@ -143,7 +147,7 @@ func init() {
 	skillUpstreamAddCmd.Flags().BoolVar(&skillUpAddPull, "pull", false, "immediately pull and merge this upstream after binding")
 	skillUpstreamAddCmd.Flags().BoolVar(&skillUpAddForce, "force", false, "with --pull, overwrite local modifications in the mount subtree")
 
-	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditSource, "source", "", "new upstream source (~/... or /... path, http(s):// URL, or skillhub[+http|+https]:// URI)")
+	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditSource, "source", "", "new upstream source (~/... or /... path, github://owner/repo[/path][@ref], http(s):// URL, or skillhub[+http|+https]:// URI)")
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditMount, "mount", "", "new mount path (relative directory or '.')")
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditAuth, "auth", "", "new secret reference ({{env:group:key}}, {{text:group:key}}, env:VAR_NAME, or clear)")
 	skillUpstreamEditCmd.Flags().StringVar(&skillUpEditAuthHeader, "auth-header", "", "new HTTP auth header name (or clear to restore Authorization Bearer)")
@@ -422,6 +426,14 @@ func formatUpstreamVersionTransition(res *skill.UpstreamCheckResult) string {
 	return cur
 }
 
+func newBatchSkillFetchOptions() skill.FetchOptions {
+	opts := skillUpstreamFetchOpts
+	if opts.Cache == nil {
+		opts.Cache = skill.NewUpstreamFetchCache()
+	}
+	return opts
+}
+
 func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 	upFilter := flattenUpstreamNames(skillCheckUpNames)
 	if len(upFilter) > 0 && (skillCheckUpAll || len(splitCommaFlags(skillCheckUpGroup)) > 0 || len(args) != 1) {
@@ -441,6 +453,7 @@ func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 	out := cmd.OutOrStdout()
 	errOut := cmd.ErrOrStderr()
 	ctx := commandContext(cmd)
+	fetchOpts := newBatchSkillFetchOptions()
 
 	results := make([]*skill.UpstreamCheckResult, 0, len(targets))
 	var upToDate, outdated, conflicted, missing, noUpstream, failed int
@@ -448,7 +461,7 @@ func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 
 	for _, entry := range targets {
 		res, checkErr := mgr.CheckUpstreamWithOptions(ctx, entry.ID, skill.CheckOptions{
-			Fetch:     skillUpstreamFetchOpts,
+			Fetch:     fetchOpts,
 			Upstreams: upFilter,
 		})
 		if checkErr != nil {
@@ -575,6 +588,7 @@ func runSkillPull(cmd *cobra.Command, args []string) error {
 	out := cmd.OutOrStdout()
 	errOut := cmd.ErrOrStderr()
 	ctx := commandContext(cmd)
+	fetchOpts := newBatchSkillFetchOptions()
 
 	if len(targets) == 0 {
 		if skippedNoUpstream > 0 {
@@ -596,7 +610,7 @@ func runSkillPull(cmd *cobra.Command, args []string) error {
 	fmt.Fprintln(out, "Plan:")
 	for _, entry := range targets {
 		res, checkErr := mgr.CheckUpstreamWithOptions(ctx, entry.ID, skill.CheckOptions{
-			Fetch:     skillUpstreamFetchOpts,
+			Fetch:     fetchOpts,
 			Upstreams: upFilter,
 		})
 		if checkErr != nil {
@@ -710,7 +724,7 @@ func runSkillPull(cmd *cobra.Command, args []string) error {
 	pulledCount := 0
 	for _, item := range updates {
 		res, err := mgr.PullUpstream(ctx, item.entry.ID, skill.PullOptions{
-			Fetch:     skillUpstreamFetchOpts,
+			Fetch:     fetchOpts,
 			Upstreams: upFilter,
 			Force:     skillPullForce,
 			Version:   skillPullVersion,

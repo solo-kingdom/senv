@@ -2,12 +2,12 @@
 name: senv-cli
 description: 使用 senv client 的 CLI/MCP 安全读写环境变量、文本块、备份块、配置文件，管理分组、SSH 资产与 LLM Provider，并为 agent 配置 senv 接入。当任务涉及本机 senv 数据、senv CLI/MCP 工具或 senv 命令开发时使用。
 metadata:
-  version: "1.33"
+  version: "1.34"
 ---
 
 # senv：agent 使用指南
 
-senv 是自建 CLI：AES-256-GCM 加密存储环境变量（env）、文本块（text）、备份块（backup）、配置文件（config）、私有 Agent Skill（skill），按 group 组织，支持 `{{env:group:key}}` / `{{text:group:key}}` 交叉引用（`backup` 不是合法引用 type）。数据目录可用 git 同步（git provider），也可接入 senv-server（server provider，见下文）。
+senv 是自建 CLI：AES-256-GCM 加密存储环境变量（env）、文本块（text）、备份块（backup）、配置文件（config）、Agent Skill（skill），按 group 组织，支持 `{{env:group:key}}` / `{{text:group:key}}` 交叉引用（`backup` 不是合法引用 type）。数据目录可用 git 同步（git provider），也可接入 senv-server（server provider，见下文）。
 
 > **分发**：本 skill 以本仓库目录为唯一事实源（SSOT），经 `senv skill add senv-cli --source .agents/skills/senv-cli --force --description "<索引说明>"` → `senv sync` → 各机 `senv skill apply senv-cli` 分发；`--force` 未传 `--description` 时保留原说明，显式传入是为了避免空值把说明清空。vault 包由本目录重建，**不要直接改 vault 或已安装副本**——任何改动先进本仓库。
 >
@@ -160,28 +160,34 @@ senv 是自建 CLI：AES-256-GCM 加密存储环境变量（env）、文本块�
 - `command` 原样写入，不做绝对路径归一（`npx`/`uvx` 依赖 agent 自身 PATH）；不透传 `disabled`/`autoApprove` 等 agent 特有键。
 - MCP 工具只提供 `mcp_server_list`（alias/传输类型/描述，不含值、env 键名、url 与 headers）；导出、导入与写入走 CLI 或 TUI MCP Tab，不能通过 MCP 工具做。
 
-## 私有 Agent Skill（`senv skill`）
+## Agent Skill（`senv skill`）
 
-把一个 skill 目录（根下直接是 `SKILL.md`）打成确定性 ustar `tar.gz`（读侧自动兼容存量未压缩 `ustar tar`）、加密入库，经 `senv sync` 跨机，再 `apply` 到本机 agent 的 skills 目录。独立 kind `skill`（索引 `skill_index.json` 在数据目录，v2 下加密存储，含分组表 `groups` 与条目安装元数据）；密文在 `<数据目录>/skills/<group>/<id>.enc`。用法以 `senv skill --help` 与各子命令 help 为准。
+`senv skill` 是统一的 Agent Skill 分发源（覆盖公开通用与私有 skill）：把一个 skill 目录（根下直接是 `SKILL.md`）打成确定性 ustar `tar.gz`（读侧自动兼容存量未压缩 `ustar tar`）、加密入库，经 `senv sync` 跨机，再 `apply` 到本机 agent 的 skills 目录。独立 kind `skill`（索引 `skill_index.json` 在数据目录，v2 下加密存储，含分组表 `groups` 与条目安装元数据）；密文在 `<数据目录>/skills/<group>/<id>.enc`。用法以 `senv skill --help` 与各子命令 help 为准。
 
 - **分组、多对多场景成员与安装元数据（ADR-0042）**：每个 skill 保留唯一存储主组（`skills/<group>/<id>.enc`），同时可通过 `SkillGroup.Skills` 加入任意多个**自定义场景分组**。分组和条目均可声明 `default_install`（是否纳入 `apply --default`）、`install_scope`（`global` | `project`）、`install_path`（仅 `project` 可选，支持 `~` 如 `~/code`）与 `targets`（`agents` | `claude`）；条目未显式设置时**仅继承主分组**（不从额外场景组继承），最终兜底 `default_install=false`、`install_scope=global`、`targets=[agents,claude]`。
 - `senv skill group list [--json]`、`show <name> [--json]`、`add <name> --description "..." [--skill id1,id2]`、`edit <name>`、`delete <name> [--force]`、`member add <group> <id...>`、`member remove <group> <id...>`、`member set <group> [<id...> | --clear]`：管理分组说明、组级策略与多对多额外成员。`default` 与含主归属 skill 的组始终禁止删除；仅含额外引用的自定义场景组须 `--force` 删除且保留 skill 本体；`member remove` 拒绝移除主归属条目（改用 `skill edit --group`）。
 - `senv skill add <id> (--source <dir|file> | --upstream <path|url>) [--group g] [--extra-group g1,g2] [--description "..."] [--version v] [--note "..."] [--default-install|--no-default-install] [--scope global|project] [--install-path ~/dir] [--target agents|claude|all] [--extra "..."|--extra-file f] [--force]`：`--source` 与 `--upstream` 至少提供其一（可同时提供以本地打包并记录上游绑定；只传 `--upstream` 时直接拉取上游打包入库）；目录内容即 skill 根（`SKILL.md` 必须直接在其下），单文件或 HTTP(S) URL 自动打成仅含根下 `SKILL.md` 的确定性 `tar.gz`；frontmatter `name` 必须等于 `<id>`；**id 在整个 vault 内全局唯一**（跨 group 也不可重名，且禁止含 `@`）；版本号优先级 `--version` > `SKILL.md` frontmatter（`version` / `metadata.version`）> HTTP `X-Skill-Version` 头 > 自动分配（新入库 `v1`，`--force` 变更递增 `v<N>`），版本快照存为 `skills/<group>/<id>@<version>.enc` 并保留 `skills/<group>/<id>.enc` 作当前活跃版；`--force` 替换归档时，**未传入的元数据 flag（group/description/安装策略/extra_info/upstream）默认保留原值**；`--extra-group` 可在入库时同时加入已存在的场景组。拒绝符号链接与特殊文件，打包时自动忽略源目录根下的普通 `.senv-owned` 文件（允许从已安装工作副本直接回灌）。不要把密钥写进 skill 目录、`--description`、`--note`、`--extra` 或 `--upstream` URL（拒绝 `userinfo`）。
 - `senv skill edit <id> [--group g] [--add-group g1,g2] [--remove-group g1,g2] [--description "..."] [--default-install true|false|inherit] [--scope global|project|inherit] [--install-path ~/dir|inherit] [--target agents|claude|all|inherit] [--extra "..."|--extra-file f] [--upstream <path|url|clear>]`：只改索引元数据不动 tar 归档；改 `--group` 原子迁移活跃版与全部版本快照密文并保留其他额外场景组；`--add-group` / `--remove-group` 维护额外归属。`extra_info`（≤32 KiB，纯文本 Markdown，不做 `{{env:...}}` 解引用）会在 `apply` 时以 `<!-- senv:extra:start -->` 区块自动追加到目标 `SKILL.md` 末尾并参与漂移检测，适合为无状态服务 skill（如 `llm-wiki`、`vanta`、`hela`）附加实例地址、凭据键名、访问方式等本地部署上下文；上游 skill 升级（`add --force` / `pull`）时自动保留。
-- **上游源追踪与拉取（ADR-0039 / ADR-0041 / ADR-0043）**：
-  - `upstream` 支持四类来源：本地目录/单文件（`~/...` 或绝对路径，禁 `..`、裸 `~`/`/`）、HTTP(S) URL（Markdown/text、zip 或 gzip tar 归档；`https://` 放行，`http://` 仅内网/本机放行，公网明文须 `SENV_ALLOW_INSECURE_HTTP=1` 豁免；重定向逐跳复验且拒绝 `userinfo` 与 `text/html`）、SkillHub URI（`skillhub://`、`skillhub+https://`、`skillhub+http://<host[:port]>/<ns>/<slug>[@<ver>]`），以及带子路径前缀的完整 SkillHub resolve URL（`http(s)://.../api/[cli/]v1/skills/<ns>/<slug>/resolve`）。
+- **上游源追踪与拉取（ADR-0039 / ADR-0041 / ADR-0043 / ADR-0044）**：
+  - `upstream` 支持五类来源：
+    1. 本地目录/单文件（`~/...` 或绝对路径，禁 `..`、裸 `~`/`/`）；
+    2. **GitHub 仓库/子目录**：`github://<owner>/<repo>[/<subpath>][@<ref>]`（省略 `@<ref>` 查 `HEAD`；`subpath` 允许合法点目录如 `.agents/skills/senv-cli`，禁 `.`/`..`/空段/`\`/`:`/query/fragment/userinfo）与浏览器 URL `https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]`。纯 Go HTTP 调 GitHub REST API + Tarball（上限 64 MiB，流式按 `subpath` 过滤，monorepo 无关目录不误伤目标 skill）；**`check-upstream`/`pull` 与 TUI 批量检查共享进程内 `UpstreamFetchCache`**（同仓多 skill 仅 1 次 commit SHA + 最多 1 次 tarball；SHA 与本地子树未变时零下载快判 `up-to-date`）；未配 `--auth` 时自动复用 `GITHUB_TOKEN`/`GH_TOKEN`（仅同源发往 API host，302 跳转 `codeload.github.com` 自动剥离），403/429 限速提示配置 `GITHUB_TOKEN` 或 `--auth`；
+    3. HTTP(S) URL（Markdown/text、zip 或 gzip tar 归档；`https://` 放行，`http://` 仅内网/本机放行，公网明文须 `SENV_ALLOW_INSECURE_HTTP=1` 豁免；重定向逐跳复验且拒绝 `userinfo` 与 `text/html`）；
+    4. SkillHub URI（`skillhub://`、`skillhub+https://`、`skillhub+http://<host[:port]>/<ns>/<slug>[@<ver>]`）；
+    5. 带子路径前缀的完整 SkillHub resolve URL（`http(s)://.../api/[cli/]v1/skills/<ns>/<slug>/resolve`）。
   - **私有上游认证与跨源隔离**：`senv skill upstream add/edit`（`--auth` / `--auth-header`）与 `senv skill add/edit`（`--upstream-auth` / `--upstream-auth-header`）**强制只接受凭据引用**（`{{env:group:key}}` / `{{text:group:key}}` 从 vault 实时解密随 sync 跨机生效，或 `env:<VAR_NAME>` 读进程环境变量），严格拒绝裸明文 token。默认发 `Authorization: Bearer <token>`；跨源 `downloadUrl` 或 302 跳转至 S3/OSS 时自动剥离认证头，避免 S3 400 与令牌泄露。SkillHub `check-upstream` 在 `fingerprint` 与本地子树哈希均未变时零下载快判 `up-to-date`；zip 纯内存安全解包（≤8 MiB / 1024 条目、拒 symlink 与 `..`、自动剥离 `.skillhub/` 与唯一冗余顶层目录）。
   - `senv skill upstream list|add|edit|remove`：管理单 skill 的多条 `(name, source, mount, auth)` 绑定（默认挂载 `references/<name>`，`--mount .` 为单根镜像）；`senv skill check-upstream [id ...] [--group g1,g2 | --all] [--upstream <name>] [--json] [--exit-code] [--refresh]`：只读比对差异，本地路径缺失报 `missing`，本地改过挂载子树报 `conflict`，加 `--exit-code` 在存在 `outdated`/`conflict`/`error` 时返回非 0 退出码。
   - `senv skill pull [id ...] | --group g1,g2 | --all [--upstream <name>] [--force] [--dry-run] [--yes] [--version v] [--note "..."] [--refresh]`：显式选择器拉取上游变更并写入新版本快照，**完整保留元数据、`extra_info` 与既有历史版本**（上游改内容未 bump 版本时自动顺延为 `<ver>-2` 等，不覆写旧快照）；非交互须 `--yes`，写操作进 `op_skill` 审计，pull 后按提示跑 `senv sync` 与 `senv skill apply`。
 - `senv skill list [--group g1,g2] [--default] [--scope global|project] [--json] [--refresh]`（展示主组与额外分组标记，`--group` 支持多组并集）、`senv skill show <id>[@<version>]`（元数据 + 额外分组 + 版本历史 + 生效安装策略 + 文件清单，不打印内容）、`senv skill version list|use|remove`（列出版本、切换/回滚当前活跃版、删除非活跃版本，支持 `<id> <ver>` 或 `<id>@<ver>`）、`senv skill remove <id>`（别名 `rm`；**只删 vault 条目、全部版本快照与全部分组中的成员引用，已 apply 到本机的目录保留**）。
-- `senv skill apply [<id>[@<version>]...] | --group g1,g2 | --default | --all`：恰好一种 skill 选择器——多个 id（可带 `@<version>` 安装指定快照而不改 vault 活跃版）、按分组（可重复或逗号分隔 `--group g1,g2`，取主归属 ∪ 额外成员去重并集；传入不存在组名时 fail-fast 报错）、**`--default`（新机初始化与日常对齐首选，只装生效 `default_install=true` 的条目）**、或 `--all`。
+- `senv skill apply [<id>[@<version>]...] | --group g1,g2 | --default | --all [--adopt]`：恰好一种 skill 选择器——多个 id（可带 `@<version>` 安装指定快照而不改 vault 活跃版）、按分组（可重复或逗号分隔 `--group g1,g2`，取主归属 ∪ 额外成员去重并集；传入不存在组名时 fail-fast 报错）、**`--default`（新机初始化与日常对齐首选，只装生效 `default_install=true` 的条目）**、或 `--all`。
   - **安装位置自动路由（未传 `--scope` 时）**：`global` → `$HOME`；`project` 且有 `install_path` → 展开该路径，**本机不存在该目录时 `skip-missing-path` 并告警跳过**（不乱建目录）；`project` 且无 `install_path` → `skip-project-only` 跳过，提示切到项目目录显式 `--scope project` 安装。
   - **防越界保护**：显式 `--scope global` 选中 `project` 类 skill 时默认 `skip-scope-mismatch` 拒绝落入全局（需 `--force-scope` 才放行）；`--scope project` 可配 `--dir <path>` 指定项目根而无需先 `cd`。
+  - **安全接管非托管目录（`--adopt`，ADR-0044）**：默认（不传 `--adopt`）对无 `.senv-owned` 的已有目录报 `skip-conflict` 跳过；显式传 `--adopt` 时，将无 `.senv-owned` 的**普通目录**规划为 `backup+overwrite`，先备份到 `$HOME/.local/state/senv/skill-apply/backups/` 再原子换入新树并写 `.senv-owned`（适合存量机器平滑切入 senv 统一分发）；**符号链接与非目录目标无论是否 `--adopt` 一律保持 `skip-conflict`**。
   - 未传 `--target` 时按每条 skill 生效 `targets` 写根；每个根动作：`create` / `skip` / `skip-conflict` / `skip-missing-path` / `skip-project-only` / `skip-scope-mismatch` / `backup+overwrite`（旧树在 `$HOME/.local/state/senv/skill-apply/backups/`）。成功后写 `.senv-owned`（带版本时写 JSON 元数据记录已装版本，无版本时为空文件）。
 - `senv skill unapply [<id>...] | --group g1,g2 | --default | --all`：选择器 / `--scope` / `--dir` / `--target` / `--dry-run` / `--yes` 与 apply 对称。只删除带 `.senv-owned` 的托管目录；不删 vault。
-- **agent 的做法**：先 `senv session status`；日常对齐或新机装机**一律用 `senv skill apply --default --dry-run`**（不要无脑 `--all` 把项目/按需 skill 装进全局）；给用户看计划并获同意后再加 `--yes`。改分组/说明/安装策略优先用 `senv skill edit`，不要用 `add --force`。
-- **与 dotf 的边界**：senv skill 只管**私有** skill 的加密同步与落盘；公开/半公开编目的全量安装仍走 `dotf agents -c`。`skill apply` 不调用、不修改 dotf，也不卸载任何 skill。同名目录若已被 dotf 或手工软链占用，senv 视为冲突并跳过，不接管。
-- **存量软链不自动迁移**：agent-data、transit 等现有「仓内目录 + 手工软链」的私有 skill 不会自动入库；要纳入需用户明确决定后手工 `skill add`，并先自行处理原软链（否则 apply 会 `skip-conflict`）。
+- **agent 的做法**：先 `senv session status`；日常对齐或新机装机**一律用 `senv skill apply --default --dry-run`**（不要无脑 `--all` 把项目/按需 skill 装进全局）；存量机器首次切入统一分发时先 `--default --adopt --dry-run` 核对计划；给用户看计划并获同意后再加 `--yes`。改分组/说明/安装策略优先用 `senv skill edit`，不要用 `add --force`。
+- **与外部工具解耦**：`skill apply` 不调用、不修改 `dotf` 等外部工具，也不卸载任何 skill。
+- **存量软链不自动迁移**：既有手工软链 skill 不会被自动入库或接管（即使 `--adopt` 也跳过符号链接）；要纳入需用户明确决定后手工 `skill add`，并先自行处理原软链（否则 apply 会 `skip-conflict`）。
 - **体积上限**：目录打包后压缩明文（`tar.gz`）≤ **1 MiB**、解压后 `tar` ≤ **8 MiB**；`skill` kind 密文单条上限保持 **1.5 MiB** 不变（server 按 kind 判断；其它 kind 仍是 512 KiB）。超限报错点名上限，不截断。
 - **server provider 发布顺序**：`skill`/`skill_index` 在同步白名单里，白名单编进 senv-server 二进制。**必须先升级 senv-server 镜像，再让任何 client `skill add` / `senv sync` push**，否则旧 server 拒绝未知 kind，整批 push 失败（对齐 backup 的发布顺序，见 `docs/senv-server.md`）。git provider 无此约束。
 - **批量与请求体**：客户端按 **≤500 条/批自动分批**推送（`SENV_PUSH_BATCH` 可调 1..1000，非法值回退默认），服务端单批上限 1000；每批成功后立即持久化同步状态，批内出现真实冲突会**停止后续批次**并保留未推条目（下次 `senv sync` 续推）。请求体上限 64 MB 仍按批生效；满额 skill（约 1.5 MiB）单批约 40 条可能触达该上限（413），大批量入库仍建议分几次 `skill add` + `senv sync`。

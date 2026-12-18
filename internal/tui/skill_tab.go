@@ -45,22 +45,22 @@ type skillTab struct {
 	form       *form
 	formSubmit func(values map[string]string) tea.Cmd
 
-	mode             skillMode
-	pendingID        string
-	pendingGroup     string
-	pendingExtraCnt  int
-	planKind         string // "apply" | "unapply"
-	planGroup        string // 非空表示整组批量计划
-	planItems        []skill.PlanItem
-	planEntries      []skillPlanEntry
-	planAll          bool   // true = 全部目标根；false = 仅当前右栏目标
-	planVersion      string // 非空 = 按指定版本快照 apply
-	pickerTitle      string
-	pickerTarget     string
-	pickerOptions    []string
-	pickerLocked     map[string]bool
-	pickerSelected   map[string]bool
-	pickerCursor     int
+	mode            skillMode
+	pendingID       string
+	pendingGroup    string
+	pendingExtraCnt int
+	planKind        string // "apply" | "unapply"
+	planGroup       string // 非空表示整组批量计划
+	planItems       []skill.PlanItem
+	planEntries     []skillPlanEntry
+	planAll         bool   // true = 全部目标根；false = 仅当前右栏目标
+	planVersion     string // 非空 = 按指定版本快照 apply
+	pickerTitle     string
+	pickerTarget    string
+	pickerOptions   []string
+	pickerLocked    map[string]bool
+	pickerSelected  map[string]bool
+	pickerCursor    int
 
 	versionsID     string
 	versionsActive string
@@ -438,8 +438,25 @@ func (t *skillTab) entryMatchesFilter(e storage.SkillEntry) bool {
 	if term == "" {
 		return true
 	}
-	hay := strings.ToLower(e.ID + " " + e.NormalizedGroup() + " " + strings.Join(t.extraGroups[e.ID], " ") + " " + e.Description + " " + e.Upstream)
-	return strings.Contains(hay, term)
+	var b strings.Builder
+	b.WriteString(e.ID)
+	b.WriteByte(' ')
+	b.WriteString(e.NormalizedGroup())
+	if extra := t.extraGroups[e.ID]; len(extra) > 0 {
+		b.WriteByte(' ')
+		b.WriteString(strings.Join(extra, " "))
+	}
+	if e.Description != "" {
+		b.WriteByte(' ')
+		b.WriteString(e.Description)
+	}
+	for _, u := range e.EffectiveUpstreams() {
+		b.WriteByte(' ')
+		b.WriteString(u.Name)
+		b.WriteByte(' ')
+		b.WriteString(u.Source)
+	}
+	return strings.Contains(strings.ToLower(b.String()), term)
 }
 
 func (t *skillTab) currentGroupRow() (skillGroupRow, bool) {
@@ -981,7 +998,7 @@ func (t *skillTab) enterAddForm() (Tab, tea.Cmd) {
 	t.form = newForm("add skill",
 		formField{key: "id", label: "id", kind: formText, validate: storage.ValidateSkillID},
 		formField{key: "source", label: "source dir/file", kind: formText, optional: true, placeholder: "/path/to/skill (or leave empty if upstream set)"},
-		formField{key: "upstream", label: "upstream", kind: formText, optional: true, placeholder: "~/path/to/skill or https://.../skill.md",
+		formField{key: "upstream", label: "upstream", kind: formText, optional: true, placeholder: "~/path, github://owner/repo/path, https://..., or skillhub://...",
 			validate: func(v string) error {
 				if strings.TrimSpace(v) == "" {
 					return nil
@@ -1071,7 +1088,7 @@ func (t *skillTab) enterEditForm() (Tab, tea.Cmd) {
 		}
 		fields = append(fields,
 			formField{key: "upstream", label: "upstream", kind: formText, optional: true, value: curSrc,
-				placeholder: "~/path/to/skill, https://.../skill.md, or empty to clear",
+				placeholder: "~/path, github://owner/repo/path, https://..., or empty to clear",
 				validate: func(v string) error {
 					s := strings.TrimSpace(v)
 					if s == "" || strings.EqualFold(s, "clear") || strings.EqualFold(s, "none") {
@@ -1213,7 +1230,7 @@ func (t *skillTab) enterUpstreamAddForm(id string) (Tab, tea.Cmd) {
 				_, err := storage.ValidateSkillUpstreamName(v)
 				return err
 			}},
-		formField{key: "source", label: "source", kind: formText, placeholder: "~/path, https://.../skill.md, or skillhub://host/ns/slug",
+		formField{key: "source", label: "source", kind: formText, placeholder: "~/path, github://owner/repo/path, https://..., or skillhub://host/ns/slug",
 			validate: func(v string) error {
 				s, err := skill.ValidateUpstreamAccess(v)
 				if err != nil {
@@ -1351,6 +1368,9 @@ func (t *skillTab) triggerCheckUpstream(all bool, forPull bool, filter []string)
 	}
 	mgrs := t.mgr
 	fetchOpts := t.fetchOptions()
+	if fetchOpts.Cache == nil {
+		fetchOpts.Cache = skill.NewUpstreamFetchCache()
+	}
 	return t, func() tea.Msg {
 		results := make([]*skill.UpstreamCheckResult, 0, len(ids))
 		for _, id := range ids {

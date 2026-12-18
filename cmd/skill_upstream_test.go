@@ -1,15 +1,19 @@
 package cmd
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -648,5 +652,144 @@ func TestSkillUpstreamPrivateSkillHubCLIFlow(t *testing.T) {
 	entry, _ := mgr.Get("corp-skill")
 	if entry.Upstreams[0].Auth != "" || entry.Upstreams[0].AuthHeader != "" {
 		t.Fatalf("expected auth & auth_header cleared, got %+v", entry.Upstreams[0])
+	}
+}
+
+func makeCLITestTarGz(t *testing.T, topDir string, files map[string]string) []byte {
+	t.Helper()
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     topDir + "/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o755,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     topDir + "/" + name,
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(tarBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return gzBuf.Bytes()
+}
+
+func TestSkillUpstreamGitHubCLIBatchCacheAndPull(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+
+	sha1 := strings.Repeat("c", 40)
+	sha2 := strings.Repeat("d", 40)
+	curSHA := sha1
+	buildFiles := func(ver string) map[string]string {
+		return map[string]string{
+			"skills/gh-a/SKILL.md": fmt.Sprintf("---\nname: gh-a\nversion: %q\n---\n# a %s\n", ver, ver),
+			"skills/gh-b/SKILL.md": fmt.Sprintf("---\nname: gh-b\nversion: %q\n---\n# b %s\n", ver, ver),
+			"skills/gh-c/SKILL.md": fmt.Sprintf("---\nname: gh-c\nversion: %q\n---\n# c %s\n", ver, ver),
+		}
+	}
+	curTarball := makeCLITestTarGz(t, "acme-skills-"+sha1[:7], buildFiles("1.0.0"))
+
+	var shaCalls, tarballCalls atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/skills/commits/HEAD":
+			shaCalls.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.github.sha")
+			_, _ = w.Write([]byte(curSHA))
+		case "/repos/acme/skills/tarball/" + sha1, "/repos/acme/skills/tarball/" + sha2:
+			tarballCalls.Add(1)
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(curTarball)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	skillUpstreamFetchOpts = skill.FetchOptions{
+		HTTPClient:    apiSrv.Client(),
+		GitHubAPIBase: apiSrv.URL,
+	}
+
+	// 新建 public 组并入库 3 个同仓 GitHub skill
+	skillGrpDescription = "public skills"
+	_ = captureStdout(t, func() {
+		if err := skillGroupAddCmd.RunE(skillGroupAddCmd, []string{"public"}); err != nil {
+			t.Fatalf("group add public: %v", err)
+		}
+	})
+	for _, id := range []string{"gh-a", "gh-b", "gh-c"} {
+		skillSource = ""
+		skillGroup = "public"
+		skillAddUpstream = "github://acme/skills/skills/" + id
+		skillAddUpstreamMount = storage.SkillUpstreamRootMount
+		_ = captureStdout(t, func() {
+			if err := skillAddCmd.RunE(&cobra.Command{}, []string{id}); err != nil {
+				t.Fatalf("add %s: %v", id, err)
+			}
+		})
+	}
+	shaCalls.Store(0)
+	tarballCalls.Store(0)
+
+	// 1. 批量 check-upstream --group public（SHA 未变）：仅 1 次 SHA + 0 次 tarball
+	var chkBuf, chkErr bytes.Buffer
+	chkCmd := &cobra.Command{}
+	chkCmd.SetOut(&chkBuf)
+	chkCmd.SetErr(&chkErr)
+	skillCheckUpGroup = []string{"public"}
+	skillCheckUpExitCode = true
+	if err := runSkillCheckUpstream(chkCmd, nil); err != nil {
+		t.Fatalf("check-upstream fast-path: %v\nout=%s\nerr=%s", err, chkBuf.String(), chkErr.String())
+	}
+	if !strings.Contains(chkBuf.String(), "3 up-to-date, 0 outdated") {
+		t.Fatalf("unexpected check-upstream output:\n%s", chkBuf.String())
+	}
+	if shaCalls.Load() != 1 || tarballCalls.Load() != 0 {
+		t.Fatalf("batch check fast-path calls = sha:%d tarball:%d, want 1/0", shaCalls.Load(), tarballCalls.Load())
+	}
+
+	// 2. 上游更新后批量 pull --group public --yes：整个批次仅 1 次 SHA + 1 次 tarball
+	curSHA = sha2
+	curTarball = makeCLITestTarGz(t, "acme-skills-"+sha2[:7], buildFiles("1.1.0"))
+	shaCalls.Store(0)
+	tarballCalls.Store(0)
+
+	var pullBuf, pullErr bytes.Buffer
+	pullCmd := &cobra.Command{}
+	pullCmd.SetOut(&pullBuf)
+	pullCmd.SetErr(&pullErr)
+	skillPullGroup = []string{"public"}
+	skillPullYes = true
+	if err := runSkillPull(pullCmd, nil); err != nil {
+		t.Fatalf("pull --group public: %v\nout=%s\nerr=%s", err, pullBuf.String(), pullErr.String())
+	}
+	if shaCalls.Load() != 1 || tarballCalls.Load() != 1 {
+		t.Fatalf("batch pull calls = sha:%d tarball:%d, want 1/1", shaCalls.Load(), tarballCalls.Load())
+	}
+	if strings.Count(pullBuf.String(), "1.0.0 -> 1.1.0") < 3 {
+		t.Fatalf("expected 3 updated skills in pull output:\n%s", pullBuf.String())
 	}
 }

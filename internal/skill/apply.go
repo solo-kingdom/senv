@@ -188,6 +188,9 @@ type PlanItem struct {
 type ApplyOptions struct {
 	ExtraInfo string
 	Version   string
+	// Adopt 允许把目标位置已存在且无 .senv-owned 标记的普通目录先备份再接管为 senv 托管目录；
+	// 符号链接与非目录目标无论 Adopt 是否开启仍一律 skip-conflict。
+	Adopt bool
 }
 
 // Result 是一个目标根的执行结果。
@@ -320,7 +323,7 @@ func (a *Applier) PlanWithExtra(id string, archive []byte, extra string) ([]Plan
 	return a.PlanWithOptions(id, archive, ApplyOptions{ExtraInfo: extra})
 }
 
-// PlanWithOptions 校验归档并根据 ApplyOptions（extra_info、目标版本）给出每个根上的动作。
+// PlanWithOptions 校验归档并根据 ApplyOptions（extra_info、目标版本、adopt）给出每个根上的动作。
 func (a *Applier) PlanWithOptions(id string, archive []byte, opts ApplyOptions) ([]PlanItem, error) {
 	ex, err := prepare(id, archive, opts)
 	if err != nil {
@@ -328,7 +331,7 @@ func (a *Applier) PlanWithOptions(id string, archive []byte, opts ApplyOptions) 
 	}
 	items := make([]PlanItem, 0, len(a.Roots))
 	for _, root := range a.Roots {
-		items = append(items, a.planRoot(ex, root))
+		items = append(items, a.planRoot(ex, root, opts))
 	}
 	return items, nil
 }
@@ -413,7 +416,7 @@ func hasOwnedMarkerInRoot(baseRoot *securefs.Root, targetSegs []string) bool {
 	return err == nil && mode.IsRegular()
 }
 
-func (a *Applier) planRoot(ex *expanded, root string) PlanItem {
+func (a *Applier) planRoot(ex *expanded, root string, opts ApplyOptions) PlanItem {
 	target := filepath.Join(a.rootDir(root), ex.id)
 	item := PlanItem{ID: ex.id, Root: root, Target: target, TargetVersion: ex.version}
 	targetSegs, baseRoot, parentExists, conflict := a.inspectParentAndTarget(root, ex.id)
@@ -439,7 +442,11 @@ func (a *Applier) planRoot(ex *expanded, root string) PlanItem {
 	case !fi.IsDir():
 		item.Action, item.Reason = ActionSkipConflict, "target exists and is not a directory"
 	case !hasOwnedMarkerInRoot(baseRoot, targetSegs):
-		item.Action, item.Reason = ActionSkipConflict, "target directory has no "+OwnedMarker+" (not managed by senv)"
+		if opts.Adopt {
+			item.Action, item.Reason = ActionBackupOverwrite, "unmanaged directory will be backed up and adopted by senv"
+		} else {
+			item.Action, item.Reason = ActionSkipConflict, "target directory has no "+OwnedMarker+" (not managed by senv)"
+		}
 	default:
 		owned, _, _ := ReadOwnedMeta(target)
 		item.InstalledVersion = owned.Version
@@ -544,7 +551,7 @@ func (a *Applier) ApplyWithExtra(id string, archive []byte, extra string) ([]Res
 	return a.ApplyWithOptions(id, archive, ApplyOptions{ExtraInfo: extra})
 }
 
-// ApplyWithOptions 根据 ApplyOptions（extra_info、目标版本）展开归档并写入 .senv-owned。
+// ApplyWithOptions 根据 ApplyOptions（extra_info、目标版本、adopt）展开归档并写入 .senv-owned。
 func (a *Applier) ApplyWithOptions(id string, archive []byte, opts ApplyOptions) ([]Result, error) {
 	ex, err := prepare(id, archive, opts)
 	if err != nil {
@@ -552,7 +559,7 @@ func (a *Applier) ApplyWithOptions(id string, archive []byte, opts ApplyOptions)
 	}
 	results := make([]Result, 0, len(a.Roots))
 	for _, root := range a.Roots {
-		item := a.planRoot(ex, root)
+		item := a.planRoot(ex, root, opts)
 		res := Result{PlanItem: item}
 		if item.Action.Changes() {
 			backup, err := a.install(ex, item)

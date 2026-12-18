@@ -44,6 +44,7 @@ const (
 	UpstreamKindPath     UpstreamKind = "path"
 	UpstreamKindHTTP     UpstreamKind = "http"
 	UpstreamKindSkillHub UpstreamKind = "skillhub"
+	UpstreamKindGitHub   UpstreamKind = "github"
 )
 
 // UpstreamStatus 表示 check-upstream 对单条上游或整条 skill 的检查结论。
@@ -94,6 +95,10 @@ type FetchOptions struct {
 	HomeDir    string
 	// SecretResolver 解析 {{env:...}} / {{text:...}} 凭据引用；Manager 方法会自动注入默认实现。
 	SecretResolver func(refExpr string) (string, error)
+	// Cache 为同批次 check-upstream / pull 共享 GitHub commit SHA 与整仓 tarball 缓存（nil 时退化为单次请求）。
+	Cache *UpstreamFetchCache
+	// GitHubAPIBase 覆写 GitHub REST API 基础地址（默认 https://api.github.com，供测试注入）。
+	GitHubAPIBase string
 }
 
 // CheckOptions 控制 CheckUpstreamWithOptions 的检查行为。
@@ -204,7 +209,7 @@ type UpstreamPullResult struct {
 	Entry            *storage.SkillEntry `json:"-"`
 }
 
-// ClassifyUpstream 判断已校验的 upstream 属于本地路径、HTTP(S) URL 还是 SkillHub 上游。
+// ClassifyUpstream 判断已校验的 upstream 属于本地路径、HTTP(S) URL、SkillHub 还是 GitHub 上游。
 func ClassifyUpstream(upstream string) UpstreamKind {
 	p := strings.TrimSpace(upstream)
 	if p == "" {
@@ -212,6 +217,9 @@ func ClassifyUpstream(upstream string) UpstreamKind {
 	}
 	if isSkillHubURI(p) || isSkillHubResolveHTTPURL(p) {
 		return UpstreamKindSkillHub
+	}
+	if isGitHubURI(p) || isGitHubTreeHTTPURL(p) {
+		return UpstreamKindGitHub
 	}
 	lower := strings.ToLower(p)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
@@ -406,6 +414,20 @@ func FetchUpstreamSpec(ctx context.Context, parentID string, spec storage.SkillU
 			return nil, err
 		}
 		fingerprint = resolved.Fingerprint
+	case UpstreamKindGitHub:
+		ghRef, err := parseGitHubUpstream(normSource)
+		if err != nil {
+			return nil, err
+		}
+		sha, err := resolveGitHubCommitSHA(ctx, ghRef, normSpec, opts)
+		if err != nil {
+			return nil, err
+		}
+		archive, err = fetchGitHubArchiveAtSHA(ctx, ghRef, sha, normSpec, opts)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint = sha
 	default:
 		return nil, fmt.Errorf("unsupported upstream %q", spec.Source)
 	}
@@ -729,7 +751,8 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 			fetched  *FetchedUpstream
 			fetchErr error
 		)
-		if ClassifyUpstream(spec.Source) == UpstreamKindSkillHub {
+		switch ClassifyUpstream(spec.Source) {
+		case UpstreamKindSkillHub:
 			normSpec, normErr := storage.NormalizeSkillUpstream(spec)
 			if normErr != nil {
 				fetchErr = normErr
@@ -755,7 +778,35 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 					fetched, fetchErr = finalizeFetchedUpstream(entry.ID, normSource, normSpec, archiveBytes, hdrVer, resolved.Fingerprint)
 				}
 			}
-		} else {
+		case UpstreamKindGitHub:
+			normSpec, normErr := storage.NormalizeSkillUpstream(spec)
+			if normErr != nil {
+				fetchErr = normErr
+			} else if normSource, accErr := ValidateUpstreamAccess(normSpec.Source); accErr != nil {
+				fetchErr = accErr
+			} else if ghRef, parseErr := parseGitHubUpstream(normSource); parseErr != nil {
+				fetchErr = parseErr
+			} else if remoteSHA, shaErr := resolveGitHubCommitSHA(ctx, ghRef, normSpec, fetchOpts); shaErr != nil {
+				fetchErr = shaErr
+			} else if remoteSHA != "" && spec.LastSyncedFingerprint != "" &&
+				remoteSHA == spec.LastSyncedFingerprint &&
+				spec.LastSyncedSHA256 != "" && curHash == spec.LastSyncedSHA256 {
+				// 远端 commit SHA 与本地挂载子树均未变化：跳过 tarball 下载直接判 up-to-date。
+				item.Status = UpstreamUpToDate
+				item.UpstreamVersion = spec.LastSyncedVersion
+				item.UpstreamFingerprint = remoteSHA
+				item.UpstreamSHA256 = curHash
+				items = append(items, item)
+				continue
+			} else {
+				archiveBytes, dlErr := fetchGitHubArchiveAtSHA(ctx, ghRef, remoteSHA, normSpec, fetchOpts)
+				if dlErr != nil {
+					fetchErr = dlErr
+				} else {
+					fetched, fetchErr = finalizeFetchedUpstream(entry.ID, normSource, normSpec, archiveBytes, "", remoteSHA)
+				}
+			}
+		default:
 			fetched, fetchErr = FetchUpstreamSpec(ctx, entry.ID, spec, fetchOpts)
 		}
 		if fetchErr != nil {

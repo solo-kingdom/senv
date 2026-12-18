@@ -474,3 +474,113 @@ func TestApplySupportsGzipAndLegacyRawTarAndRejectsGzipBomb(t *testing.T) {
 		t.Fatalf("rejected bomb must not create state dir: %v", err)
 	}
 }
+
+func TestApplyAdoptUnmanagedDirAndStillRejectSymlink(t *testing.T) {
+	a := newTestApplier(t)
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"SKILL.md": goodSkillMD,
+		"new.txt":  "from-senv\n",
+	})
+	arch, err := Pack(src)
+	if err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+
+	// .agents/skills/demo: 普通非托管目录（无 .senv-owned，模拟旧 dotf 落盘）
+	agentsTarget := filepath.Join(a.rootDir(".agents/skills"), "demo")
+	writeTree(t, agentsTarget, map[string]string{
+		"SKILL.md": "old unmanaged skill\n",
+		"old.txt":  "legacy-dotf\n",
+	})
+
+	// .claude/skills/demo: 符号链接目标（即使 --adopt 也必须继续 skip-conflict）
+	realOutside := t.TempDir()
+	writeTree(t, realOutside, map[string]string{"SKILL.md": "external\n"})
+	claudeRoot := a.rootDir(".claude/skills")
+	if err := os.MkdirAll(claudeRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeTarget := filepath.Join(claudeRoot, "demo")
+	if err := os.Symlink(realOutside, claudeTarget); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 默认 Adopt=false：两处均为 skip-conflict
+	planDefault, err := a.PlanWithOptions("demo", arch, ApplyOptions{Version: "v1"})
+	if err != nil {
+		t.Fatalf("Plan default: %v", err)
+	}
+	if planDefault[0].Action != ActionSkipConflict || planDefault[1].Action != ActionSkipConflict {
+		t.Fatalf("default plan = %+v, want both skip-conflict", planDefault)
+	}
+
+	// 2. Adopt=true：普通非托管目录规划为 backup+overwrite，符号链接保持 skip-conflict
+	planAdopt, err := a.PlanWithOptions("demo", arch, ApplyOptions{Version: "v1", Adopt: true})
+	if err != nil {
+		t.Fatalf("Plan adopt: %v", err)
+	}
+	if planAdopt[0].Action != ActionBackupOverwrite || planAdopt[0].Reason != "unmanaged directory will be backed up and adopted by senv" {
+		t.Fatalf("adopt agents plan = %+v", planAdopt[0])
+	}
+	if planAdopt[1].Action != ActionSkipConflict {
+		t.Fatalf("adopt symlink target must stay skip-conflict, got %+v", planAdopt[1])
+	}
+
+	// 3. ApplyWithOptions(Adopt=true)：备份旧目录、替换并写 .senv-owned，不动符号链接
+	results, err := a.ApplyWithOptions("demo", arch, ApplyOptions{Version: "v1", Adopt: true})
+	if err != nil {
+		t.Fatalf("Apply adopt: %v", err)
+	}
+	if results[0].Err != nil || results[0].Action != ActionBackupOverwrite || results[0].Backup == "" {
+		t.Fatalf("apply agents result = %+v", results[0])
+	}
+	if results[1].Action != ActionSkipConflict || results[1].Backup != "" {
+		t.Fatalf("apply symlink result = %+v", results[1])
+	}
+	// 旧目录完整备份在 StateDir/backups/
+	if got := readFile(t, filepath.Join(results[0].Backup, "old.txt")); got != "legacy-dotf\n" {
+		t.Fatalf("backup old.txt = %q, want legacy-dotf", got)
+	}
+	// 新目录含新内容与 .senv-owned 元数据
+	if got := readFile(t, filepath.Join(agentsTarget, "new.txt")); got != "from-senv\n" {
+		t.Fatalf("adopted new.txt = %q", got)
+	}
+	owned, ok, err := ReadOwnedMeta(agentsTarget)
+	if err != nil || !ok || owned.Version != "v1" {
+		t.Fatalf("ReadOwnedMeta after adopt = (%+v, %v, %v)", owned, ok, err)
+	}
+	// 符号链接保持原样
+	fi, err := os.Lstat(claudeTarget)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink target was modified: fi=%v err=%v", fi, err)
+	}
+
+	// 4. 再次 Plan（即使 Adopt=false）：已接管目录幂等 skip
+	planAfter, err := a.PlanWithOptions("demo", arch, ApplyOptions{Version: "v1"})
+	if err != nil || planAfter[0].Action != ActionSkip {
+		t.Fatalf("post-adopt plan = %+v, err=%v", planAfter, err)
+	}
+
+	// 5. 普通文件目标与父目录符号链接在 Adopt=true 下也必须保持 skip-conflict
+	a2 := newTestApplier(t)
+	if err := os.MkdirAll(a2.rootDir(".agents/skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a2.rootDir(".agents/skills"), "demo"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(a2.Base, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realOutside, filepath.Join(a2.Base, ".claude", "skills")); err != nil {
+		t.Fatal(err)
+	}
+	planEdge, err := a2.PlanWithOptions("demo", arch, ApplyOptions{Adopt: true})
+	if err != nil {
+		t.Fatalf("Plan edge: %v", err)
+	}
+	if planEdge[0].Action != ActionSkipConflict || planEdge[1].Action != ActionSkipConflict {
+		t.Fatalf("file target and symlink parent must stay skip-conflict under adopt: %+v", planEdge)
+	}
+}

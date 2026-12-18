@@ -67,6 +67,7 @@ const (
 var (
 	validSkillVersionRE       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	validSkillHubSegmentRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validGitHubOwnerRepoRE    = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	validUpstreamEnvAuthRE    = regexp.MustCompile(`^env:[A-Za-z_][A-Za-z0-9_]*$`)
 	validUpstreamVaultAuthRE  = regexp.MustCompile(`^\{\{(env|text):([^:{}]+)(?::([^:{}]+))?\}\}$`)
 	validUpstreamAuthHeaderRE = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+\\-.^_`|~]+$")
@@ -563,6 +564,10 @@ func ValidateSkillExtraInfo(raw string) (string, error) {
 // ValidateSkillUpstream 校验并归一 skill 上游源地址（空值表示未绑定）。
 // 仅做静态语法与安全校验（不依赖本机环境变量），保证跨机同步后索引始终可读：
 //   - HTTP(S) URL：须包含 host，拒绝 userinfo（防凭据落入可同步索引）；
+//     其中 https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>] 按 GitHub 仓库/子目录上游校验；
+//   - GitHub URI（github://<owner>/<repo>[/<subpath>][@<ref>]）：
+//     owner/repo 匹配 [A-Za-z0-9._-]+（非 . / ..），subpath 允许合法点目录段如 .agents，
+//     严禁 . / .. / 空段 / \ / : / query / fragment / userinfo；
 //   - SkillHub URI（skillhub:// / skillhub+https:// / skillhub+http://）：
 //     须为 <scheme>://<host[:port]>/<namespace>/<slug>[@<version>]，拒绝 userinfo/query/fragment；
 //   - 本地路径：须为 ~/... 或绝对路径（目录或单文件），拒绝 '..' 穿越段、裸 '~' 或 '/'。
@@ -581,6 +586,16 @@ func ValidateSkillUpstream(raw string) (string, error) {
 	}
 	lower := strings.ToLower(p)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if owner, repo, subpath, ref, isGH, err := ParseGitHubSkillUpstream(p); isGH {
+			if err != nil {
+				return "", err
+			}
+			norm := "https://github.com/" + owner + "/" + repo + "/tree/" + ref
+			if subpath != "" {
+				norm += "/" + subpath
+			}
+			return norm, nil
+		}
 		u, err := url.Parse(p)
 		if err != nil || u.Host == "" || u.Hostname() == "" {
 			return "", fmt.Errorf("invalid skill upstream URL %q: must be http(s)://host/path", raw)
@@ -591,20 +606,199 @@ func ValidateSkillUpstream(raw string) (string, error) {
 		u.Scheme = strings.ToLower(u.Scheme)
 		return u.String(), nil
 	}
+	if strings.HasPrefix(lower, "github://") {
+		owner, repo, subpath, ref, _, err := ParseGitHubSkillUpstream(p)
+		if err != nil {
+			return "", err
+		}
+		norm := "github://" + owner + "/" + repo
+		if subpath != "" {
+			norm += "/" + subpath
+		}
+		if ref != "" {
+			norm += "@" + ref
+		}
+		return norm, nil
+	}
 	if strings.HasPrefix(lower, "skillhub://") || strings.HasPrefix(lower, "skillhub+https://") || strings.HasPrefix(lower, "skillhub+http://") {
 		return validateSkillHubUpstreamURI(raw, p)
 	}
 	if strings.Contains(p, "://") {
-		return "", fmt.Errorf("invalid skill upstream %q: only http(s), skillhub(+http/+https), or local paths (~/... or /...) are supported", raw)
+		return "", fmt.Errorf("invalid skill upstream %q: only http(s), github, skillhub(+http/+https), or local paths (~/... or /...) are supported", raw)
 	}
 	norm, err := ValidateSkillInstallPath(p)
 	if err != nil {
-		return "", fmt.Errorf("invalid skill upstream %q: must be an http(s)/skillhub URL, absolute path, or start with ~/", raw)
+		return "", fmt.Errorf("invalid skill upstream %q: must be an http(s)/github/skillhub URL, absolute path, or start with ~/", raw)
 	}
 	if norm == "~" || norm == "/" {
 		return "", fmt.Errorf("invalid skill upstream %q: cannot point to root or home directory", raw)
 	}
 	return norm, nil
+}
+
+func isValidGitHubOwnerRepo(part string) bool {
+	return validGitHubOwnerRepoRE.MatchString(part) && part != "." && part != ".."
+}
+
+func validateGitHubSubpath(raw string, segs []string) error {
+	for _, seg := range segs {
+		switch seg {
+		case "":
+			return fmt.Errorf("invalid github upstream %q: empty path segment in subpath", raw)
+		case ".", "..":
+			return fmt.Errorf("invalid github upstream %q: %q segment is not allowed in subpath", raw, seg)
+		}
+		if strings.ContainsAny(seg, "\\:?#") {
+			return fmt.Errorf("invalid github upstream %q: forbidden character in subpath segment %q", raw, seg)
+		}
+		for _, r := range seg {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("invalid github upstream %q: control character in subpath", raw)
+			}
+		}
+	}
+	return nil
+}
+
+func validateGitHubRef(raw, ref string) error {
+	if ref == "" {
+		return fmt.Errorf("invalid github upstream %q: empty ref", raw)
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") {
+		return fmt.Errorf("invalid github upstream %q: ref %q cannot start or end with '/'", raw, ref)
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
+		return fmt.Errorf("invalid github upstream %q: invalid ref %q", raw, ref)
+	}
+	if strings.ContainsAny(ref, "\\:?#*~^[ \t") {
+		return fmt.Errorf("invalid github upstream %q: forbidden character in ref %q", raw, ref)
+	}
+	for _, r := range ref {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid github upstream %q: control character in ref", raw)
+		}
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("invalid github upstream %q: invalid ref segment %q", raw, seg)
+		}
+	}
+	return nil
+}
+
+// ParseGitHubSkillUpstream 识别并解析 GitHub 上游源地址：
+//   - github://<owner>/<repo>[/<subpath>][@<ref>]（ref 可为空，运行时回落 HEAD）
+//   - https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]
+//
+// 返回 isGitHub=true 表示地址属于 GitHub 上游形态（即便语法非法也会返回 err）；
+// 返回 isGitHub=false 表示非 GitHub 形态（如普通 HTTP URL 或本地路径）。
+func ParseGitHubSkillUpstream(raw string) (owner, repo, subpath, ref string, isGitHub bool, err error) {
+	p := strings.Trim(raw, " \t")
+	if p == "" {
+		return "", "", "", "", false, nil
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "github://") {
+		rest := p[len("github://"):]
+		if strings.ContainsAny(rest, "?#") {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: query and fragment are not allowed", raw)
+		}
+		if strings.ContainsAny(rest, "\\:") {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: forbidden character ('\\' or ':') is not allowed", raw)
+		}
+		for _, r := range rest {
+			if r < 0x20 || r == 0x7f {
+				return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: contains control characters", raw)
+			}
+		}
+		ownerPart, afterOwner, ok := strings.Cut(rest, "/")
+		if !ok || ownerPart == "" {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: must be github://<owner>/<repo>[/<subpath>][@<ref>]", raw)
+		}
+		if strings.Contains(ownerPart, "@") {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: embedded credentials (userinfo) are not allowed", raw)
+		}
+		if !isValidGitHubOwnerRepo(ownerPart) {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: invalid owner %q", raw, ownerPart)
+		}
+		pathPart, refPart, hasAt := strings.Cut(afterOwner, "@")
+		if hasAt {
+			if strings.Contains(refPart, "@") {
+				return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: multiple '@' in ref specifier", raw)
+			}
+			if verr := validateGitHubRef(raw, refPart); verr != nil {
+				return "", "", "", "", true, verr
+			}
+			if strings.HasSuffix(pathPart, "/") {
+				return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: empty path segment before '@'", raw)
+			}
+		} else if strings.HasSuffix(pathPart, "/") && !strings.HasSuffix(pathPart, "//") {
+			pathPart = strings.TrimSuffix(pathPart, "/")
+		}
+		segs := strings.Split(pathPart, "/")
+		if len(segs) < 1 || !isValidGitHubOwnerRepo(segs[0]) {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: invalid repo %q", raw, segs[0])
+		}
+		if len(segs) > 1 {
+			if serr := validateGitHubSubpath(raw, segs[1:]); serr != nil {
+				return "", "", "", "", true, serr
+			}
+			subpath = strings.Join(segs[1:], "/")
+		}
+		return ownerPart, segs[0], subpath, refPart, true, nil
+	}
+
+	if strings.HasPrefix(lower, "https://") {
+		u, perr := url.Parse(p)
+		if perr != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			return "", "", "", "", false, nil
+		}
+		if port := u.Port(); port != "" && port != "443" {
+			return "", "", "", "", false, nil
+		}
+		rawPath := strings.TrimPrefix(u.Path, "/")
+		segs := strings.Split(rawPath, "/")
+		if len(segs) < 3 || segs[2] != "tree" {
+			return "", "", "", "", false, nil
+		}
+		if u.User != nil {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: embedded credentials (userinfo) are not allowed", raw)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: query and fragment are not allowed", raw)
+		}
+		if strings.ContainsAny(u.Path, "\\:") || strings.Contains(p, "\\") {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: forbidden character ('\\' or ':') is not allowed", raw)
+		}
+		lowerRawPath := strings.ToLower(u.RawPath)
+		if strings.Contains(lowerRawPath, "%2f") || strings.Contains(lowerRawPath, "%5c") {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: encoded path separator is not allowed", raw)
+		}
+		if !isValidGitHubOwnerRepo(segs[0]) {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: invalid owner %q", raw, segs[0])
+		}
+		if !isValidGitHubOwnerRepo(segs[1]) {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: invalid repo %q", raw, segs[1])
+		}
+		if len(segs) > 4 && segs[len(segs)-1] == "" && segs[len(segs)-2] != "" {
+			segs = segs[:len(segs)-1]
+		}
+		if len(segs) < 4 || segs[3] == "" {
+			return "", "", "", "", true, fmt.Errorf("invalid github upstream %q: missing ref after /tree/", raw)
+		}
+		if verr := validateGitHubRef(raw, segs[3]); verr != nil {
+			return "", "", "", "", true, verr
+		}
+		if len(segs) > 4 {
+			if serr := validateGitHubSubpath(raw, segs[4:]); serr != nil {
+				return "", "", "", "", true, serr
+			}
+			subpath = strings.Join(segs[4:], "/")
+		}
+		return segs[0], segs[1], subpath, segs[3], true, nil
+	}
+
+	return "", "", "", "", false, nil
 }
 
 func validateSkillHubUpstreamURI(raw, trimmed string) (string, error) {

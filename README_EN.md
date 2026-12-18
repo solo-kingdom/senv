@@ -18,7 +18,7 @@
 - ✅ **SSH asset management** - Manage existing host profiles and private keys encrypted, with OpenSSH config export, key materialization on disk, local default keypair, host/keypair CRUD and linking in the TUI (keypair rename cascades to hosts), plus read-only MCP queries
 - ✅ **LLM model catalog** - `senv ai refresh` fetches the models.dev provider/model catalog and caches it locally for offline lookup (`senv ai catalog status`)
 - ✅ **LLM provider management** - `senv ai provider add/edit/rename/list/show/remove` stores AI service profiles encrypted, supports `--api-shape` (openai-chat / openai-responses / anthropic) to declare the API shape, keeps credentials in the vault, assembles model sets automatically from the models.dev catalog, and validates context windows when adding or editing models
-- ✅ **Private Agent Skills** - `senv skill add/list/show/remove/apply/unapply` encrypts skill directories into the vault and syncs them; `apply` supports global/`--scope project`, multi-id / `--all`, and `--target agents|claude` (independent of the dotf public catalog)
+- ✅ **Unified Agent Skills distribution** - `senv skill add/list/show/remove/version/upstream/check-upstream/pull/apply/unapply` encrypts public & private skill directories into the vault with upstream tracking (local, GitHub repo/subpath with batch cache, HTTP(S), and private SkillHub) and syncs them; `apply` supports global/`--scope project`, `--default`/`--group`/`--all`, `--target agents|claude`, and `--adopt` to safely back up and adopt existing unmanaged plain directories
 
 ## Installation
 
@@ -425,17 +425,21 @@ Exposed tools (25 total): `senv_env_get/set/delete/list/export`, `senv_text_get/
 
 > Security note: writing into an agent's config hands senv's read/write capabilities to the model in that agent's context. Use as needed; for sensitive writes, check the audit log (`~/.log/senv/audit.log`).
 
-### 11. Manage private Agent Skills (senv skill)
+### 11. Unified Agent Skills distribution (senv skill)
 
-Encrypt a skill directory (with `SKILL.md` directly at its root) into the vault, carry it to other machines with `senv sync`, then write it into the local agent skills directories. Meant for private skills; the public/semi-public catalog still goes through `dotf agents -c`, and `senv skill` neither calls nor modifies dotf.
+Encrypt public or private skill directories (with `SKILL.md` directly at their root) into the vault, optionally track upstreams (local paths, GitHub repos/subdirectories, HTTP(S) URLs, or private SkillHub registries), carry them to other machines with `senv sync`, and write them into the local agent skills directories. `senv skill` runs standalone and neither calls nor modifies external tools such as dotf.
 
 ```bash
+senv skill group add public --description "public skills" --default-install --scope global
 senv skill add my-skill --source ./my-skill --description "notes"   # SKILL.md frontmatter name must equal the id
-senv skill list                          # list (filter with --group)
-senv skill show my-skill                 # metadata and file list; contents are not printed
+senv skill add taskrail --upstream github://sunzhenkai/solo-skills/skills/taskrail --mount . --group public
+senv skill check-upstream --group public # batch-cached check; zero tarball download when commit SHA is unchanged
+senv skill pull --group public --dry-run # preview upstream updates (pass --yes to write new versions)
+senv skill list                          # list (filter with --group / --default / --scope / --json)
+senv skill show my-skill                 # metadata, versions, policy, and file list; contents are not printed
 senv sync                                # sync to other machines together with the rest of the vault
-senv skill apply --all --dry-run         # print the plan first (select-all)
-senv skill apply --all --yes             # write ~/.agents/skills/<id> and ~/.claude/skills/<id>
+senv skill apply --default --dry-run     # print the plan first for default-installed skills
+senv skill apply --default --adopt --yes # back up & adopt existing unmanaged plain directories (symlinks still skipped)
 senv skill apply a b --yes               # multi-select ids
 senv skill apply --all --scope project --target agents --yes  # current project, ./.agents/skills only
 senv skill unapply my-skill --yes        # remove managed local trees only
@@ -445,8 +449,9 @@ senv skill remove my-skill               # removes the vault entry only; applied
 Notes:
 
 - **Ids are unique across the whole vault** (not per group); replacing needs `--force`. Symbolic links and special files are rejected.
-- **apply selectors**: one or more ids (multi-select), `--group`, or `--all` (select-all). `--scope global|project` (default global); `--target agents|claude|all` (repeatable/comma-separated, default all).
-- **apply conflict policy**: if the target is a symbolic link, or an existing directory without a `.senv-owned` marker, it is skipped with a warning. A marked directory whose content changed is moved to `~/.local/state/senv/skill-apply/backups/` (outside the skills directories) before the new version is swapped in. Global home comes from the OS; project root is the current working directory; neither is affected by `--path`.
+- **GitHub upstreams & batch cache**: supports `github://<owner>/<repo>[/<subpath>][@<ref>]` and `https://github.com/<owner>/<repo>/tree/<ref>[/<subpath>]`. Batch `check-upstream`/`pull` share an in-memory cache per run (1 commit SHA request and at most 1 tarball download per repo; 0 downloads when SHA and local subtree are unchanged). When `--auth` is unset, `GITHUB_TOKEN`/`GH_TOKEN` is attached automatically to the API origin only and stripped on cross-origin redirects (`codeload.github.com`).
+- **apply selectors**: one or more ids (multi-select), `--group`, `--default`, or `--all` (select-all). `--scope global|project` (omitted = auto-route by policy); `--target agents|claude|all` (repeatable/comma-separated).
+- **apply conflict policy & `--adopt`**: by default, if the target is a symbolic link, non-directory, or an existing directory without a `.senv-owned` marker, it is skipped with a warning. Passing `--adopt` backs up an existing unmanaged **plain directory** to `~/.local/state/senv/skill-apply/backups/` before atomically swapping in the new version with `.senv-owned`; symbolic links and non-directories are still always skipped. A marked directory whose content changed is likewise backed up before replacement. Global home comes from the OS; project root is the current working directory; neither is affected by `--path`.
 - **Existing symlinked skills are not migrated automatically**: they are never taken over. To bring one in, run `skill add` yourself and deal with the old symlink first.
 - **Size limits**: the packed directory is at most 1 MiB of plaintext; a `skill` entry may be at most 1.5 MiB of ciphertext on the server (other kinds stay at 512 KiB).
 - **With the server provider, upgrade senv-server first, then `skill add` / `senv sync`**: an old server does not know `skill` / `skill_index` and rejects the whole push batch (the git provider has no such constraint; see [docs/senv-server.md](docs/senv-server.md) for the release order).

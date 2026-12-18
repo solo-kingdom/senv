@@ -94,6 +94,7 @@ var (
 	skillApplyScope      string
 	skillApplyDir        string
 	skillApplyForceScope bool
+	skillApplyAdopt      bool
 	skillApplyTargets    []string
 )
 
@@ -1315,12 +1316,14 @@ Target roots (optional; default is each skill's effective targets):
 Per target directory the plan is one of:
   create               target does not exist
   skip                 a senv-managed directory already has identical content
-  skip-conflict        target is a symbolic link, or an existing directory without
-                       a .senv-owned marker; left untouched, with a warning
+  skip-conflict        target is a symbolic link, non-directory, or an existing
+                       directory without a .senv-owned marker (unless --adopt is passed
+                       for a plain directory); left untouched, with a warning
   skip-missing-path    project install_path does not exist on this machine
   skip-project-only    project skill has no install_path; run with --scope project
   skip-scope-mismatch  project skill skipped under --scope global (use --force-scope)
-  backup+overwrite     a senv-managed directory (has .senv-owned) whose content differs;
+  backup+overwrite     a senv-managed directory (has .senv-owned) whose content differs,
+                       or an unmanaged plain directory when --adopt is passed;
                        the old tree moves to $HOME/.local/state/senv/skill-apply/backups/
                        (outside the skills directories) before the new one is swapped in
 
@@ -1369,6 +1372,7 @@ func init() {
 		c.Flags().BoolVarP(&skillApplyYes, "yes", "y", false, "do not ask for confirmation")
 		addRefreshFlag(c)
 	}
+	skillApplyCmd.Flags().BoolVar(&skillApplyAdopt, "adopt", false, "back up and adopt existing unmanaged skill directories (without .senv-owned; symlinks are still skipped)")
 
 	skillAddCmd.Flags().StringVar(&skillSource, "source", "", "skill source directory or single SKILL.md file")
 	skillAddCmd.Flags().StringVar(&skillGroup, "group", "", "primary group name (default: default; with --force keeps the existing group)")
@@ -1381,7 +1385,7 @@ func init() {
 	skillAddCmd.Flags().StringArrayVar(&skillAddTargets, "target", nil, "target roots: agents, claude, or all (omitted = inherit group)")
 	skillAddCmd.Flags().StringVar(&skillAddExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (do not put secrets)")
 	skillAddCmd.Flags().StringVar(&skillAddExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
-	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /..., http(s):// URL, or skillhub[+http|+https]:// URI)")
+	skillAddCmd.Flags().StringVar(&skillAddUpstream, "upstream", "", "upstream source to track (local ~/... or /..., github://owner/repo[/path][@ref], http(s):// URL, or skillhub[+http|+https]:// URI)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamName, "upstream-name", "", "name for the upstream binding (default: skill id)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamMount, "mount", "", "mount path for --upstream (default: references/<name>; use '.' for root mirror)")
 	skillAddCmd.Flags().StringVar(&skillAddUpstreamAuth, "upstream-auth", "", "secret reference for --upstream ({{env:group:key}}, {{text:group:key}}, or env:VAR_NAME)")
@@ -1401,7 +1405,7 @@ func init() {
 	skillEditCmd.Flags().StringArrayVar(&skillEditTargets, "target", nil, "agents, claude, all, or inherit")
 	skillEditCmd.Flags().StringVar(&skillEditExtra, "extra", "", "extra Markdown context appended to SKILL.md on apply (empty/clear to remove)")
 	skillEditCmd.Flags().StringVar(&skillEditExtraFile, "extra-file", "", "read extra Markdown context from file (or '-' for stdin)")
-	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, http(s)/skillhub URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
+	skillEditCmd.Flags().StringVar(&skillEditUpstream, "upstream", "", "single upstream source (~/... or /... path, github://owner/repo[/path][@ref], http(s)/skillhub URL, or empty/clear to remove all; use 'skill upstream' for multiple)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamMount, "mount", "", "mount path when binding a single upstream via --upstream (default: references/<id>; '.' for root)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuth, "upstream-auth", "", "secret reference for single upstream ({{env:group:key}}, {{text:group:key}}, env:VAR_NAME, or clear)")
 	skillEditCmd.Flags().StringVar(&skillEditUpstreamAuthHeader, "upstream-auth-header", "", "custom HTTP auth header name for single upstream (or clear for Authorization Bearer)")
@@ -1729,6 +1733,7 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 			items, err = tgt.applier.PlanWithOptions(id, archive, skill.ApplyOptions{
 				ExtraInfo: tgt.entry.ExtraInfo,
 				Version:   targetVer,
+				Adopt:     skillApplyAdopt,
 			})
 			if err == nil {
 				archives[id] = applyArchive{data: archive, version: targetVer}
@@ -1784,6 +1789,7 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 		results, err := tgt.applier.ApplyWithOptions(id, arc.data, skill.ApplyOptions{
 			ExtraInfo: tgt.entry.ExtraInfo,
 			Version:   arc.version,
+			Adopt:     skillApplyAdopt,
 		})
 		if err != nil {
 			failures++

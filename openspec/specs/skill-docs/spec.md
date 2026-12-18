@@ -7,10 +7,10 @@ TBD - created by archiving change senv-skills-config-docs. Update Purpose after 
 
 ### Requirement: senv-cli skill 说明 skill 配置面
 
-仓内 `.agents/skills/senv-cli/SKILL.md` SHALL 说明 `senv skill add/list/show/remove/apply` 的用法，并写明：与 dotf 的边界、存量软链不自动迁移、明文 1 MiB 与 skill 密文 1.5 MiB 上限、server provider 须先升级 senv-server 再 `skill add`/push、大批量 push 可能触达 64 MB 请求体上限。
+仓内 `.agents/skills/senv-cli/SKILL.md` SHALL 说明 `senv skill add/list/show/remove/apply/upstream/check-upstream/pull` 的用法（含 `github://` 上游、批次缓存与 `apply --adopt` 安全接管），并写明：与外部工具（dotf）解耦、存量软链不自动迁移、明文 1 MiB 与 skill 密文 1.5 MiB 上限、server provider 须先升级 senv-server 再 `skill add`/push、大批量 push 可能触达 64 MB 请求体上限。
 
 #### Scenario: 读者查 server 升级顺序
-- **WHEN** agent 阅读「私有 Agent Skill」一节
+- **WHEN** agent 阅读「Agent Skill（`senv skill`）」一节
 - **THEN** 能读到「先升级 senv-server 镜像，再 `skill add` / `senv sync`」及原因
 
 #### Scenario: 命令与 help 一致

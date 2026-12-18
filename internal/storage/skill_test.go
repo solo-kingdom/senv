@@ -1018,3 +1018,88 @@ func TestSkillUpstreamSkillHubAndAuthValidation(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", got)
 	}
 }
+
+func TestSkillUpstreamGitHubValidation(t *testing.T) {
+	validSources := map[string]string{
+		"github://sunzhenkai/solo-skills/skills/taskrail":                              "github://sunzhenkai/solo-skills/skills/taskrail",
+		"GITHUB://solo-kingdom/senv/.agents/skills/senv-cli":                           "github://solo-kingdom/senv/.agents/skills/senv-cli",
+		"github://sunzhenkai/dotfiles/agents/skills/dotfiles/":                         "github://sunzhenkai/dotfiles/agents/skills/dotfiles",
+		"github://mattpocock/skills/skills/engineering/codebase-design@main":           "github://mattpocock/skills/skills/engineering/codebase-design@main",
+		"github://owner.1/repo_2-test":                                                 "github://owner.1/repo_2-test",
+		"github://owner/repo@feature/v2.1":                                             "github://owner/repo@feature/v2.1",
+		"github://owner/repo/skills/.hidden@0123456789abcdef0123456789abcdef01234567":  "github://owner/repo/skills/.hidden@0123456789abcdef0123456789abcdef01234567",
+		"https://github.com/sunzhenkai/solo-skills/tree/main":                          "https://github.com/sunzhenkai/solo-skills/tree/main",
+		"https://github.com/sunzhenkai/solo-skills/tree/main/":                         "https://github.com/sunzhenkai/solo-skills/tree/main",
+		"https://github.com/solo-kingdom/senv/tree/main/.agents/skills/senv-cli":       "https://github.com/solo-kingdom/senv/tree/main/.agents/skills/senv-cli",
+		"HTTPS://GitHub.com/mattpocock/skills/tree/v1.0/skills/engineering/grilling/":  "https://github.com/mattpocock/skills/tree/v1.0/skills/engineering/grilling",
+		"https://github.com/sunzhenkai/solo-skills/blob/main/skills/taskrail/SKILL.md": "https://github.com/sunzhenkai/solo-skills/blob/main/skills/taskrail/SKILL.md",
+	}
+	for raw, want := range validSources {
+		got, err := ValidateSkillUpstream(raw)
+		if err != nil {
+			t.Errorf("ValidateSkillUpstream(%q) unexpected err: %v", raw, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ValidateSkillUpstream(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// 验证 ParseGitHubSkillUpstream 解析结果
+	owner, repo, subpath, ref, isGH, err := ParseGitHubSkillUpstream("github://solo-kingdom/senv/.agents/skills/senv-cli@release/v1")
+	if err != nil || !isGH || owner != "solo-kingdom" || repo != "senv" || subpath != ".agents/skills/senv-cli" || ref != "release/v1" {
+		t.Fatalf("ParseGitHubSkillUpstream github:// = (%q,%q,%q,%q,%v,%v)", owner, repo, subpath, ref, isGH, err)
+	}
+	owner, repo, subpath, ref, isGH, err = ParseGitHubSkillUpstream("https://github.com/solo-kingdom/senv/tree/main/.agents/skills/senv-cli")
+	if err != nil || !isGH || owner != "solo-kingdom" || repo != "senv" || subpath != ".agents/skills/senv-cli" || ref != "main" {
+		t.Fatalf("ParseGitHubSkillUpstream tree URL = (%q,%q,%q,%q,%v,%v)", owner, repo, subpath, ref, isGH, err)
+	}
+	// 非 /tree/ URL 不按 GitHub 上游解析
+	_, _, _, _, isGH, err = ParseGitHubSkillUpstream("https://github.com/owner/repo/blob/main/SKILL.md")
+	if err != nil || isGH {
+		t.Fatalf("blob URL should not be parsed as GitHub tree upstream: isGH=%v err=%v", isGH, err)
+	}
+
+	invalidSources := []string{
+		"github://",
+		"github://owner",
+		"github://owner/",
+		"github:///repo",
+		"github://./repo",
+		"github://../repo",
+		"github://owner/.",
+		"github://owner/..",
+		"github://user:pass@owner/repo",
+		"github://user@owner/repo",
+		"github://owner:443/repo",
+		"github://owner/repo/skills/../secret",
+		"github://owner/repo/skills/./foo",
+		"github://owner/repo/skills//foo",
+		"github://owner/repo//",
+		"github://owner/repo/skills\\foo",
+		"github://owner/repo/skills:foo",
+		"github://owner/repo/skills/foo?ref=main",
+		"github://owner/repo/skills/foo#readme",
+		"github://owner/repo@",
+		"github://owner/repo/@main",
+		"github://owner/repo@a@b",
+		"github://owner/repo@../evil",
+		"github://owner/repo@/main",
+		"github://owner/repo@main/",
+		"github://owner/repo@main..dev",
+		"https://user:pass@github.com/owner/repo/tree/main/skills/foo",
+		"https://github.com/owner/repo/tree/",
+		"https://github.com/owner/repo/tree/main/skills/../etc",
+		"https://github.com/owner/repo/tree/main/skills/./etc",
+		"https://github.com/owner/repo/tree/main/skills//foo",
+		"https://github.com/owner/repo/tree/main/skills/foo?tab=1",
+		"https://github.com/owner/repo/tree/main/skills/foo#frag",
+		"https://github.com/owner/repo/tree/main/skills:foo",
+		"https://github.com/owner/repo/tree/main/skills\\foo",
+	}
+	for _, raw := range invalidSources {
+		if got, err := ValidateSkillUpstream(raw); err == nil {
+			t.Errorf("ValidateSkillUpstream(%q) should fail, got %q", raw, got)
+		}
+	}
+}
