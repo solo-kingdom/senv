@@ -582,9 +582,16 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 	files := make(map[string][]byte)
 	execModes := make(map[string]bool)
 	var (
-		entryCount int
-		totalBytes int64
+		entryCount   int
+		plannedBytes int64
+		totalBytes   int64
+		blobsToFetch []struct {
+			rel   string
+			entry githubTreeEntry
+		}
 	)
+	// 先做完整元数据预检（路径、symlink、数量与总大小），超限时零 blob 下载直接 fail-fast。
+	seenRel := make(map[string]struct{}, len(subTree.Tree))
 	for _, entry := range subTree.Tree {
 		rel := strings.TrimPrefix(strings.TrimSuffix(entry.Path, "/"), "./")
 		if isIgnoredZipPath(rel) {
@@ -611,15 +618,28 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 		default:
 			return nil, fmt.Errorf("github archive entry %q has unsupported type %q (mode %s): only regular files and directories are allowed", rel, entry.Type, entry.Mode)
 		}
-
-		if _, dup := files[rel]; dup {
+		if _, dup := seenRel[rel]; dup {
 			return nil, fmt.Errorf("duplicate archive path %q in GitHub tree", rel)
 		}
-		remaining := int64(MaxUncompressedArchiveBytes) - totalBytes
-		if remaining < 0 || (entry.Size > 0 && entry.Size > remaining) {
-			return nil, errUncompressedTooLarge(totalBytes + max(entry.Size, 1))
+		seenRel[rel] = struct{}{}
+		if entry.Size > 0 {
+			plannedBytes += entry.Size
+			if plannedBytes > MaxUncompressedArchiveBytes {
+				return nil, errUncompressedTooLarge(plannedBytes)
+			}
 		}
-		data, err := fetchGitHubBlobRaw(ctx, client, apiBase, ghRef, entry.SHA, rel, remaining, spec, authHdr, authVal)
+		blobsToFetch = append(blobsToFetch, struct {
+			rel   string
+			entry githubTreeEntry
+		}{rel: rel, entry: entry})
+	}
+
+	for _, item := range blobsToFetch {
+		remaining := int64(MaxUncompressedArchiveBytes) - totalBytes
+		if remaining < 0 {
+			return nil, errUncompressedTooLarge(totalBytes + 1)
+		}
+		data, err := fetchGitHubBlobRaw(ctx, client, apiBase, ghRef, item.entry.SHA, item.rel, remaining, spec, authHdr, authVal)
 		if err != nil {
 			return nil, err
 		}
@@ -627,9 +647,9 @@ func fetchGitHubSubpathViaTreesAPI(ctx context.Context, ghRef githubUpstreamRef,
 		if totalBytes > MaxUncompressedArchiveBytes {
 			return nil, errUncompressedTooLarge(totalBytes)
 		}
-		files[rel] = data
-		if entry.Mode == "100755" {
-			execModes[rel] = true
+		files[item.rel] = data
+		if item.entry.Mode == "100755" {
+			execModes[item.rel] = true
 		}
 	}
 
