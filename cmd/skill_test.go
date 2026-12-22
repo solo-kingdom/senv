@@ -42,6 +42,7 @@ func resetSkillFlags(t *testing.T) {
 		skillAddExtra, skillAddExtraFile = "", ""
 		skillAddUpstream, skillAddUpstreamName, skillAddUpstreamMount, skillAddUpstreamAuth, skillAddUpstreamAuthHeader = "", "", "", "", ""
 		skillAddVersion, skillAddNote, skillAddMode = "", "", ""
+		skillAddKeepVersions = skill.DefaultKeepVersions
 		skillEditGroup, skillEditAddGroups, skillEditRemoveGroups = "", nil, nil
 		skillEditDescription, skillEditDefault = "", ""
 		skillEditScope, skillEditInstallPath, skillEditTargets = "", "", nil
@@ -50,6 +51,7 @@ func resetSkillFlags(t *testing.T) {
 		skillEditMode, skillEditForce = "", false
 		skillListGroups, skillListDefaultOnly, skillListScope, skillListJSON, skillListTerminalWidth = nil, false, "", false, 0
 		skillVersionListJSON = false
+		skillVersionPruneAll, skillVersionPruneKeep, skillVersionPruneDryRun, skillVersionPruneJSON = false, skill.DefaultKeepVersions, false, false
 		skillGrpListJSON, skillGrpShowJSON = false, false
 		skillGrpDescription, skillGrpDefault, skillGrpEditDefault = "", false, ""
 		skillGrpScope, skillGrpInstallPath, skillGrpTargets = "", "", nil
@@ -590,5 +592,68 @@ func TestRenderSkillListTableShowsExtraGroups(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in output:\n%s", want, out)
 		}
+	}
+}
+
+func TestSkillVersionPruneCLI(t *testing.T) {
+	_, _ = newAuditTestProject(t)
+	resetSkillFlags(t)
+
+	// 写入 6 版（通过 --keep-versions 0 跳过自动裁剪）
+	dir := writeSkillFixture(t, "prune-cli")
+	for i := 1; i <= 6; i++ {
+		if err := os.WriteFile(filepath.Join(dir, "step.txt"), []byte(strings.Repeat("z", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		skillSource = dir
+		skillForce = i > 1
+		skillAddKeepVersions = 0
+		c := &cobra.Command{}
+		c.Flags().Int("keep-versions", skill.DefaultKeepVersions, "")
+		if err := c.Flags().Set("keep-versions", "0"); err != nil {
+			t.Fatal(err)
+		}
+		captureStdout(t, func() {
+			if err := skillAddCmd.RunE(c, []string{"prune-cli"}); err != nil {
+				t.Fatalf("skill add v%d: %v", i, err)
+			}
+		})
+	}
+
+	// 1. --dry-run 预览不删
+	skillVersionPruneAll = true
+	skillVersionPruneKeep = 3
+	skillVersionPruneDryRun = true
+	var dryBuf bytes.Buffer
+	dryCmd := &cobra.Command{}
+	dryCmd.SetOut(&dryBuf)
+	if err := skillVersionPruneCmd.RunE(dryCmd, nil); err != nil {
+		t.Fatalf("prune dry-run: %v", err)
+	}
+	if !strings.Contains(dryBuf.String(), "Would prune 3 version snapshot(s)") {
+		t.Fatalf("dry-run output = %q", dryBuf.String())
+	}
+
+	// 2. 实际裁剪
+	skillVersionPruneDryRun = false
+	var runBuf bytes.Buffer
+	runCmd := &cobra.Command{}
+	runCmd.SetOut(&runBuf)
+	if err := skillVersionPruneCmd.RunE(runCmd, nil); err != nil {
+		t.Fatalf("prune exec: %v", err)
+	}
+	if !strings.Contains(runBuf.String(), "✓ Pruned 3 version snapshot(s)") {
+		t.Fatalf("prune output = %q", runBuf.String())
+	}
+
+	// 3. 再次执行无剩余可裁剪项
+	var noopBuf bytes.Buffer
+	noopCmd := &cobra.Command{}
+	noopCmd.SetOut(&noopBuf)
+	if err := skillVersionPruneCmd.RunE(noopCmd, nil); err != nil {
+		t.Fatalf("second prune: %v", err)
+	}
+	if !strings.Contains(noopBuf.String(), "Nothing to prune") {
+		t.Fatalf("noop output = %q", noopBuf.String())
 	}
 }

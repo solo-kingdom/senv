@@ -72,7 +72,8 @@ func recordHistoryPreimages(ctx context.Context, tx pgx.Tx, vaultID int64, entri
 		      AS u(kind, grp, key, new_ct, new_del)
 		 JOIN entries e
 		   ON e.vault_id = $1 AND e.kind = u.kind AND e.grp = u.grp AND e.key = u.key
-		 WHERE (e.ciphertext IS DISTINCT FROM u.new_ct OR e.deleted IS DISTINCT FROM u.new_del)`,
+		 WHERE (e.ciphertext IS DISTINCT FROM u.new_ct OR e.deleted IS DISTINCT FROM u.new_del)
+		   AND NOT (e.kind = 'skill' AND position('@' IN e.key) > 0)`,
 		vaultID, clientID, userID, kinds, grps, keys, cts, dels)
 	return err
 }
@@ -106,6 +107,88 @@ func pruneHistory(ctx context.Context, tx pgx.Tx, vaultID int64, retain int, ent
 		   ) ranked WHERE ranked.rn > $2
 		 )`, vaultID, retain, kinds, grps, keys)
 	return err
+}
+
+// HistoryPruneOptions 控制 admin 侧历史表清理条件（至少需指定一项）。
+type HistoryPruneOptions struct {
+	// Retain > 0 时按每条目保留最近 Retain 版（与 PruneAllHistory 相同）
+	Retain int
+	// Before 非 nil 时删除 replaced_at（回落 created_at）早于 Before 的历史行（含 vault_metadata_history）
+	Before *time.Time
+	// PurgeSkillVersions 为 true 时删除 entries_history 中所有 kind='skill' 且 key 含 '@' 的存量快照历史行
+	PurgeSkillVersions bool
+}
+
+// PruneHistory 按组合条件分批清理所有 vault 的条目历史与 metadata 历史，返回总删除行数。
+func (s *pgStore) PruneHistory(ctx context.Context, opts HistoryPruneOptions) (int64, error) {
+	if opts.Retain < 0 {
+		return 0, validationErrorf("history retain 不能为负数")
+	}
+	if opts.Retain == 0 && opts.Before == nil && !opts.PurgeSkillVersions {
+		return 0, validationErrorf("至少需指定一项历史清理条件（retain / before / purge-skill-versions）")
+	}
+
+	var total int64
+	if opts.PurgeSkillVersions {
+		for {
+			tag, err := s.pool.Exec(ctx,
+				`DELETE FROM entries_history WHERE id IN (
+				   SELECT id FROM entries_history
+				   WHERE kind = 'skill' AND position('@' IN key) > 0
+				   LIMIT 5000
+				 )`)
+			if err != nil {
+				return total, err
+			}
+			n := tag.RowsAffected()
+			total += n
+			if n < 5000 {
+				break
+			}
+		}
+	}
+	if opts.Before != nil {
+		for {
+			tag, err := s.pool.Exec(ctx,
+				`DELETE FROM entries_history WHERE id IN (
+				   SELECT id FROM entries_history
+				   WHERE COALESCE(replaced_at, created_at) < $1
+				   LIMIT 5000
+				 )`, *opts.Before)
+			if err != nil {
+				return total, err
+			}
+			n := tag.RowsAffected()
+			total += n
+			if n < 5000 {
+				break
+			}
+		}
+		for {
+			tag, err := s.pool.Exec(ctx,
+				`DELETE FROM vault_metadata_history WHERE id IN (
+				   SELECT id FROM vault_metadata_history
+				   WHERE replaced_at < $1
+				   LIMIT 5000
+				 )`, *opts.Before)
+			if err != nil {
+				return total, err
+			}
+			n := tag.RowsAffected()
+			total += n
+			if n < 5000 {
+				break
+			}
+		}
+	}
+	if opts.Retain > 0 {
+		n, err := s.PruneAllHistory(ctx, opts.Retain)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // PruneAllHistory 由 admin 侧清理：把所有 vault 的条目历史与 metadata 历史

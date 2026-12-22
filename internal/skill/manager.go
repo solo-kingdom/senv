@@ -15,6 +15,9 @@ import (
 	"github.com/wii/senv/internal/storage"
 )
 
+// DefaultKeepVersions 是 bundled skill 默认保留的最多历史版本快照数（含当前活跃版）。
+const DefaultKeepVersions = 5
+
 // ErrExternalSkillNoArchive 表示目标 skill 处于 external 指针模式，不在 vault 内存储 .enc 归档。
 var ErrExternalSkillNoArchive = errors.New("external pointer skill has no vault archive")
 
@@ -79,9 +82,11 @@ type AddOptions struct {
 	Upstreams          []storage.SkillUpstream // 多上游显式列表（优先级高于 Upstream 单字段）
 	UpstreamsSet       bool                    // Force 替换时：false 且 Upstreams 为空则保留原上游列表
 	Fetch              FetchOptions
-	Version            string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
-	Note               string // 本次版本发布说明
-	StorageMode        string // "" / "bundled"（默认密文托管）或 "external"（单根远端指针，不入 vault）
+	Version         string // 显式指定版本号（优先级高于 SKILL.md frontmatter）
+	Note            string // 本次版本发布说明
+	StorageMode     string // "" / "bundled"（默认密文托管）或 "external"（单根远端指针，不入 vault）
+	KeepVersions    int    // 写入后每个 skill 最多保留的版本快照数（KeepVersionsSet=false 默认 DefaultKeepVersions；<=0 关闭自动裁剪）
+	KeepVersionsSet bool
 	// Force 允许替换已存在的同 id skill 或同版本号快照（CreatedAt 与未传入的元数据保留）。
 	Force bool
 }
@@ -677,6 +682,15 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 		})
 	}
 
+	keepLimit := DefaultKeepVersions
+	if opts.KeepVersionsSet {
+		keepLimit = opts.KeepVersions
+	}
+	var prunedVersions []storage.SkillVersion
+	if keepLimit > 0 && len(versions) > keepLimit {
+		versions, prunedVersions = trimSkillVersions(versions, targetVer, keepLimit)
+	}
+
 	entry := storage.SkillEntry{
 		ID:             opts.ID,
 		Group:          group,
@@ -721,6 +735,12 @@ func (m *Manager) addLocked(opts AddOptions, archive []byte, fmVer string) (*sto
 	index.Skills[opts.ID] = entry
 	if err := m.storage.SaveSkillIndexWithKey(index, key); err != nil {
 		return nil, fmt.Errorf("failed to save skill index: %w", err)
+	}
+	// 索引已更新后再删除被自动裁剪掉的旧版本密文（失败只留可被 doctor 看到的孤儿文件）。
+	for _, pv := range prunedVersions {
+		if err := m.storage.DeleteSkillVersion(group, opts.ID, pv.Version); err != nil {
+			return nil, err
+		}
 	}
 	// 索引已指向新位置后再清理旧分组里的密文；失败只留下可被 doctor 看到的孤儿文件。
 	if exists && !existing.IsExternal() && existing.NormalizedGroup() != group {
@@ -2600,6 +2620,206 @@ func (m *Manager) RemoveVersion(id, version string) (*storage.SkillEntry, error)
 			return err
 		}
 		result = &entry
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// trimSkillVersions 将版本列表裁剪到最多 keep 版，始终保留 active 版本，
+// 其余按列表末尾优先保留最新快照，返回保持原有相对顺序的 (kept, removed)。
+func trimSkillVersions(versions []storage.SkillVersion, active string, keep int) (kept, removed []storage.SkillVersion) {
+	if keep <= 0 || len(versions) <= keep {
+		return append([]storage.SkillVersion(nil), versions...), nil
+	}
+	keepIdx := make(map[int]bool, keep)
+	if active != "" {
+		for i := len(versions) - 1; i >= 0; i-- {
+			if versions[i].Version == active {
+				keepIdx[i] = true
+				break
+			}
+		}
+	}
+	for i := len(versions) - 1; i >= 0 && len(keepIdx) < keep; i-- {
+		if keepIdx[i] {
+			continue
+		}
+		keepIdx[i] = true
+	}
+	kept = make([]storage.SkillVersion, 0, len(keepIdx))
+	removed = make([]storage.SkillVersion, 0, len(versions)-len(keepIdx))
+	for i, v := range versions {
+		if keepIdx[i] {
+			kept = append(kept, v)
+		} else {
+			removed = append(removed, v)
+		}
+	}
+	return kept, removed
+}
+
+// PruneVersionsOptions 控制批量裁剪旧版本快照的参数。
+type PruneVersionsOptions struct {
+	IDs    []string // 指定裁剪的 skill id 列表（与 All 互斥）
+	All    bool     // 裁剪全部 bundled skill
+	Keep   int      // 每个 skill 保留的最新版本数（含活跃版本，必须 >= 1）
+	DryRun bool     // 仅计算预览，不修改索引也不删除密文
+}
+
+// PruneSkillResult 描述单个 skill 的版本裁剪结果。
+type PruneSkillResult struct {
+	ID            string   `json:"id"`
+	Group         string   `json:"group"`
+	ActiveVersion string   `json:"active_version,omitempty"`
+	KeptCount     int      `json:"kept_count"`
+	Removed       []string `json:"removed"`
+	FreedBytes    int64    `json:"freed_bytes"`
+}
+
+// PruneVersionsResult 汇总一次批量裁剪的结果。
+type PruneVersionsResult struct {
+	Keep            int                `json:"keep"`
+	DryRun          bool               `json:"dry_run"`
+	Skills          []PruneSkillResult `json:"skills"`
+	TotalRemoved    int                `json:"total_removed"`
+	TotalFreedBytes int64              `json:"total_freed_bytes"`
+}
+
+// PruneVersions 批量裁剪指定或全部 bundled skill 的历史版本快照，每项保留最新 opts.Keep 版（始终保留活跃版本）。
+func (m *Manager) PruneVersions(opts PruneVersionsOptions) (*PruneVersionsResult, error) {
+	if opts.Keep <= 0 {
+		return nil, fmt.Errorf("keep must be >= 1, got %d", opts.Keep)
+	}
+	if opts.All && len(opts.IDs) > 0 {
+		return nil, fmt.Errorf("cannot specify both --all and explicit skill ids")
+	}
+	if !opts.All && len(opts.IDs) == 0 {
+		return nil, fmt.Errorf("specify at least one skill id or pass --all")
+	}
+	var uniqueIDs []string
+	if !opts.All {
+		seen := make(map[string]bool, len(opts.IDs))
+		for _, id := range opts.IDs {
+			if err := storage.ValidateSkillID(id); err != nil {
+				return nil, err
+			}
+			if !seen[id] {
+				seen[id] = true
+				uniqueIDs = append(uniqueIDs, id)
+			}
+		}
+	}
+
+	type pendingDelete struct {
+		group   string
+		id      string
+		version string
+	}
+
+	compute := func(index *storage.SkillIndex) (*PruneVersionsResult, []pendingDelete, error) {
+		var targets []string
+		if opts.All {
+			targets = make([]string, 0, len(index.Skills))
+			for id := range index.Skills {
+				targets = append(targets, id)
+			}
+			sort.Strings(targets)
+		} else {
+			targets = uniqueIDs
+			for _, id := range targets {
+				entry, ok := index.Skills[id]
+				if !ok {
+					return nil, nil, fmt.Errorf("skill %q not found", id)
+				}
+				if entry.IsExternal() {
+					return nil, nil, fmt.Errorf("external skill %q does not store archive versions", id)
+				}
+			}
+		}
+
+		res := &PruneVersionsResult{
+			Keep:   opts.Keep,
+			DryRun: opts.DryRun,
+			Skills: []PruneSkillResult{},
+		}
+		var deletes []pendingDelete
+		now := time.Now()
+		for _, id := range targets {
+			entry := index.Skills[id]
+			if entry.IsExternal() || len(entry.Versions) <= opts.Keep {
+				continue
+			}
+			kept, removed := trimSkillVersions(entry.Versions, entry.CurrentVersion, opts.Keep)
+			if len(removed) == 0 {
+				continue
+			}
+			grp := entry.NormalizedGroup()
+			sr := PruneSkillResult{
+				ID:            id,
+				Group:         grp,
+				ActiveVersion: entry.CurrentVersion,
+				KeptCount:     len(kept),
+				Removed:       make([]string, 0, len(removed)),
+			}
+			for _, v := range removed {
+				sr.Removed = append(sr.Removed, v.Version)
+				sr.FreedBytes += int64(v.Size)
+				deletes = append(deletes, pendingDelete{group: grp, id: id, version: v.Version})
+			}
+			res.Skills = append(res.Skills, sr)
+			res.TotalRemoved += len(removed)
+			res.TotalFreedBytes += sr.FreedBytes
+
+			if !opts.DryRun {
+				entry.Versions = kept
+				entry.UpdatedAt = now
+				index.Skills[id] = entry
+			}
+		}
+		return res, deletes, nil
+	}
+
+	if opts.DryRun {
+		key, err := m.cryptoKey()
+		if err != nil {
+			return nil, err
+		}
+		index, err := m.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load skill index: %w", err)
+		}
+		res, _, err := compute(index)
+		return res, err
+	}
+
+	var result *PruneVersionsResult
+	err := m.mutate(func(locked *Manager) error {
+		key, err := locked.cryptoKey()
+		if err != nil {
+			return err
+		}
+		index, err := locked.storage.LoadSkillIndexWithKey(key)
+		if err != nil {
+			return fmt.Errorf("failed to load skill index: %w", err)
+		}
+		res, deletes, err := compute(index)
+		if err != nil {
+			return err
+		}
+		if len(deletes) > 0 {
+			if err := locked.storage.SaveSkillIndexWithKey(index, key); err != nil {
+				return fmt.Errorf("failed to save skill index: %w", err)
+			}
+			for _, d := range deletes {
+				if err := locked.storage.DeleteSkillVersion(d.group, d.id, d.version); err != nil {
+					return err
+				}
+			}
+		}
+		result = res
 		return nil
 	})
 	if err != nil {

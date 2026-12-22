@@ -878,6 +878,10 @@ func (f *fakeStore) PruneAllHistory(_ context.Context, _ int) (int64, error) {
 	return 0, errors.New("fakeStore: not implemented")
 }
 
+func (f *fakeStore) PruneHistory(_ context.Context, _ store.HistoryPruneOptions) (int64, error) {
+	return 0, errors.New("fakeStore: not implemented")
+}
+
 func (f *fakeStore) ListHistory(_ context.Context, userID int64, vault string, _ store.HistoryFilter) ([]store.HistoryVersion, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -66,6 +66,10 @@ func (f *fakeInner) SetMaxTombstonesPerPush(n int) {}
 
 func (f *fakeInner) PruneAllHistory(_ context.Context, _ int) (int64, error) { return 0, nil }
 
+func (f *fakeInner) PruneHistory(_ context.Context, _ HistoryPruneOptions) (int64, error) {
+	return 0, nil
+}
+
 func (f *fakeInner) TouchClient(_ context.Context, clientID int64) {
 	f.touchMu.Lock()
 	defer f.touchMu.Unlock()

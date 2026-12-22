@@ -765,3 +765,160 @@ func TestManagerCustomGroupsAndMembership(t *testing.T) {
 		t.Fatalf("scene members after Remove(gamma) = %+v, want empty", sceneDetail.Members)
 	}
 }
+
+func TestSkillAutoKeepVersionsOnAdd(t *testing.T) {
+	mgr, st := newTestManager(t)
+
+	// 1. 默认自动保留最新 DefaultKeepVersions (5) 版
+	for i := 1; i <= 7; i++ {
+		src := skillSource(t, "auto-keep", map[string]string{"ver.txt": strings.Repeat("x", i)})
+		if _, err := mgr.Add(AddOptions{
+			ID:        "auto-keep",
+			SourceDir: src,
+			Force:     i > 1,
+		}); err != nil {
+			t.Fatalf("Add v%d: %v", i, err)
+		}
+	}
+	vers, cur, err := mgr.ListVersions("auto-keep")
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	if cur != "v7" || len(vers) != DefaultKeepVersions {
+		t.Fatalf("got cur=%q len=%d (%+v), want cur=v7 len=%d", cur, len(vers), vers, DefaultKeepVersions)
+	}
+	wantVers := []string{"v3", "v4", "v5", "v6", "v7"}
+	for i, want := range wantVers {
+		if vers[i].Version != want {
+			t.Fatalf("vers[%d] = %q, want %q", i, vers[i].Version, want)
+		}
+	}
+	// 被自动裁剪掉的 v1、v2 密文文件须从磁盘删除
+	for _, gone := range []string{"v1", "v2"} {
+		p := filepath.Join(st.GetDataPath(), storage.SkillVersionEncryptedFile("default", "auto-keep", gone))
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("pruned snapshot %s still exists (err=%v)", gone, err)
+		}
+	}
+
+	// 2. KeepVersionsSet=true 且 KeepVersions=0 时不裁剪
+	for i := 1; i <= 7; i++ {
+		src := skillSource(t, "keep-all", map[string]string{"ver.txt": strings.Repeat("y", i)})
+		if _, err := mgr.Add(AddOptions{
+			ID:              "keep-all",
+			SourceDir:       src,
+			KeepVersions:    0,
+			KeepVersionsSet: true,
+			Force:           i > 1,
+		}); err != nil {
+			t.Fatalf("Add keep-all v%d: %v", i, err)
+		}
+	}
+	versAll, _, err := mgr.ListVersions("keep-all")
+	if err != nil || len(versAll) != 7 {
+		t.Fatalf("keep-all versions len = %d (err=%v), want 7", len(versAll), err)
+	}
+
+	// 3. 自定义 KeepVersions=2
+	src := skillSource(t, "keep-all", map[string]string{"ver.txt": "eighth"})
+	if _, err := mgr.Add(AddOptions{
+		ID:              "keep-all",
+		SourceDir:       src,
+		KeepVersions:    2,
+		KeepVersionsSet: true,
+		Force:           true,
+	}); err != nil {
+		t.Fatalf("Add keep-all v8 keep=2: %v", err)
+	}
+	vers2, cur2, err := mgr.ListVersions("keep-all")
+	if err != nil || cur2 != "v8" || len(vers2) != 2 || vers2[0].Version != "v7" || vers2[1].Version != "v8" {
+		t.Fatalf("after keep=2: cur=%q vers=%+v err=%v", cur2, vers2, err)
+	}
+}
+
+func TestSkillPruneVersions(t *testing.T) {
+	mgr, st := newTestManager(t)
+
+	// 写入 6 版（关闭自动裁剪），再切回旧版 v2 为活跃版
+	for i := 1; i <= 6; i++ {
+		src := skillSource(t, "alpha", map[string]string{"ver.txt": strings.Repeat("a", i*10)})
+		if _, err := mgr.Add(AddOptions{
+			ID:              "alpha",
+			SourceDir:       src,
+			KeepVersions:    0,
+			KeepVersionsSet: true,
+			Force:           i > 1,
+		}); err != nil {
+			t.Fatalf("Add alpha v%d: %v", i, err)
+		}
+	}
+	if _, err := mgr.UseVersion("alpha", "v2"); err != nil {
+		t.Fatalf("UseVersion(v2): %v", err)
+	}
+
+	// beta 只有 2 版，不应被 keep=3 裁剪
+	for i := 1; i <= 2; i++ {
+		src := skillSource(t, "beta", map[string]string{"ver.txt": strings.Repeat("b", i)})
+		if _, err := mgr.Add(AddOptions{
+			ID:        "beta",
+			SourceDir: src,
+			Force:     i > 1,
+		}); err != nil {
+			t.Fatalf("Add beta v%d: %v", i, err)
+		}
+	}
+
+	// 1. DryRun 预览不改盘
+	dryRes, err := mgr.PruneVersions(PruneVersionsOptions{All: true, Keep: 3, DryRun: true})
+	if err != nil {
+		t.Fatalf("PruneVersions dry-run: %v", err)
+	}
+	if dryRes.TotalRemoved != 3 || len(dryRes.Skills) != 1 || dryRes.Skills[0].ID != "alpha" {
+		t.Fatalf("dryRes = %+v", dryRes)
+	}
+	// 活跃版 v2 必须被保留，另留最新两版 v5、v6 -> 移除 v1, v3, v4
+	if got := strings.Join(dryRes.Skills[0].Removed, ","); got != "v1,v3,v4" {
+		t.Fatalf("dry-run removed = %q, want v1,v3,v4", got)
+	}
+	if vers, _, _ := mgr.ListVersions("alpha"); len(vers) != 6 {
+		t.Fatalf("dry-run must not mutate index, got %d versions", len(vers))
+	}
+
+	// 2. 实际裁剪
+	res, err := mgr.PruneVersions(PruneVersionsOptions{All: true, Keep: 3})
+	if err != nil {
+		t.Fatalf("PruneVersions: %v", err)
+	}
+	if res.TotalRemoved != 3 || res.TotalFreedBytes <= 0 {
+		t.Fatalf("res = %+v", res)
+	}
+	vers, cur, err := mgr.ListVersions("alpha")
+	if err != nil || cur != "v2" || len(vers) != 3 {
+		t.Fatalf("after prune: cur=%q vers=%+v err=%v", cur, vers, err)
+	}
+	if got := vers[0].Version + "," + vers[1].Version + "," + vers[2].Version; got != "v2,v5,v6" {
+		t.Fatalf("kept versions = %q, want v2,v5,v6", got)
+	}
+	for _, gone := range []string{"v1", "v3", "v4"} {
+		p := filepath.Join(st.GetDataPath(), storage.SkillVersionEncryptedFile("default", "alpha", gone))
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("removed snapshot %s still exists (err=%v)", gone, err)
+		}
+	}
+	// 再次裁剪应无操作
+	noop, err := mgr.PruneVersions(PruneVersionsOptions{IDs: []string{"alpha"}, Keep: 3})
+	if err != nil || noop.TotalRemoved != 0 {
+		t.Fatalf("second prune = %+v err=%v", noop, err)
+	}
+
+	// 3. 参数校验
+	if _, err := mgr.PruneVersions(PruneVersionsOptions{All: true, Keep: 0}); err == nil {
+		t.Fatal("keep=0 should fail")
+	}
+	if _, err := mgr.PruneVersions(PruneVersionsOptions{All: true, IDs: []string{"alpha"}, Keep: 3}); err == nil {
+		t.Fatal("--all with IDs should fail")
+	}
+	if _, err := mgr.PruneVersions(PruneVersionsOptions{Keep: 3}); err == nil {
+		t.Fatal("missing --all and IDs should fail")
+	}
+}

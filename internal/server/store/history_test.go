@@ -231,3 +231,97 @@ func TestPruneAllHistory(t *testing.T) {
 		t.Fatalf("history after prune = %d, want 2", len(h))
 	}
 }
+
+// 不可变 skill@* 版本快照更新与删除不应写入 entries_history，而活跃主条目仍正常留存前像。
+func TestEntryHistorySkipsSkillVersionSnapshots(t *testing.T) {
+	s := NewSQL(testdb.New(t))
+	ctx := context.Background()
+	userID, _ := newTestUser(t, s, "alice")
+
+	// 活跃主条目 skill/base/butler：写入 -> 更新 -> 删除，均应留存前像
+	pushEntry(t, s, userID, "main", "skill", "base", "butler", 0, []byte("active-v1"))
+	pushEntry(t, s, userID, "main", "skill", "base", "butler", 1, []byte("active-v2"))
+
+	// 版本快照 skill/base/butler@v1：写入 -> 覆写 -> tombstone 删除，均不应留存前像
+	pushEntry(t, s, userID, "main", "skill", "base", "butler@v1", 0, []byte("snap-v1"))
+	pushEntry(t, s, userID, "main", "skill", "base", "butler@v1", 3, []byte("snap-v1-force"))
+	if _, _, err := s.PushEntries(ctx, userID, 0, "main", []Entry{
+		{Kind: "skill", Grp: "base", Key: "butler@v1", BaseRevision: 4, Deleted: true},
+	}); err != nil {
+		t.Fatalf("delete butler@v1: %v", err)
+	}
+
+	activeHist, err := s.ListHistory(ctx, userID, "main", HistoryFilter{Kind: "skill", Grp: "base", Key: "butler"})
+	if err != nil || len(activeHist) != 1 {
+		t.Fatalf("active skill history len = %d (err=%v), want 1", len(activeHist), err)
+	}
+	snapHist, err := s.ListHistory(ctx, userID, "main", HistoryFilter{Kind: "skill", Grp: "base", Key: "butler@v1"})
+	if err != nil || len(snapHist) != 0 {
+		t.Fatalf("skill@v1 history len = %d (err=%v), want 0", len(snapHist), err)
+	}
+}
+
+// PruneHistory 支持 purge-skill-versions、before 与 retain 组合清理。
+func TestPruneHistoryOptions(t *testing.T) {
+	s := NewSQL(testdb.New(t))
+	s.SetHistoryRetain(10)
+	ctx := context.Background()
+	userID, _ := newTestUser(t, s, "alice")
+
+	// 造常规历史：env/g/K 有 4 条历史，skill/base/butler 有 2 条历史
+	for i := 1; i <= 5; i++ {
+		pushEntry(t, s, userID, "main", "env", "g", "K", int64(i-1), []byte{byte(i)})
+	}
+	pushEntry(t, s, userID, "main", "skill", "base", "butler", 0, []byte("s1"))
+	pushEntry(t, s, userID, "main", "skill", "base", "butler", 6, []byte("s2"))
+	pushEntry(t, s, userID, "main", "skill", "base", "butler", 7, []byte("s3"))
+
+	// 直接插入 2 条存量 skill@* 历史行（模拟升级前已落库的数据）
+	var vaultID int64
+	if err := s.pool.QueryRow(ctx, `SELECT id FROM vaults WHERE user_id = $1 AND name = 'main'`, userID).Scan(&vaultID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx,
+		`INSERT INTO entries_history (vault_id, kind, grp, key, ciphertext, revision, created_at, deleted, replaced_at)
+		 VALUES ($1, 'skill', 'base', 'butler@v1', $2, 100, now(), false, now()),
+		        ($1, 'skill', 'base', 'butler@v2', $3, 101, now(), false, now())`,
+		vaultID, []byte("old-v1"), []byte("old-v2")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 把 env/g/K 最老的 2 条历史时间拨回 45 天前
+	oldTime := time.Now().Add(-45 * 24 * time.Hour)
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE entries_history SET replaced_at = $1, created_at = $1
+		 WHERE vault_id = $2 AND kind = 'env' AND key = 'K' AND revision IN (1, 2)`,
+		oldTime, vaultID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 空选项报错
+	if _, err := s.PruneHistory(ctx, HistoryPruneOptions{}); err == nil {
+		t.Fatal("empty HistoryPruneOptions should fail")
+	}
+
+	// 1. 仅清理存量 skill@* 历史
+	n, err := s.PruneHistory(ctx, HistoryPruneOptions{PurgeSkillVersions: true})
+	if err != nil || n != 2 {
+		t.Fatalf("PurgeSkillVersions = (%d, %v), want (2, nil)", n, err)
+	}
+	if h, _ := s.ListHistory(ctx, userID, "main", HistoryFilter{Kind: "skill", Grp: "base", Key: "butler"}); len(h) != 2 {
+		t.Fatalf("active skill history should remain untouched, got %d", len(h))
+	}
+
+	// 2. 按时间清理 30 天前的历史（命中 env/g/K 的 rev 1、2）
+	cutoff := time.Now().Add(-30 * 24 * time.Hour)
+	n, err = s.PruneHistory(ctx, HistoryPruneOptions{Before: &cutoff})
+	if err != nil || n != 2 {
+		t.Fatalf("PruneHistory(Before) = (%d, %v), want (2, nil)", n, err)
+	}
+
+	// 3. 按 retain=1 裁剪剩余（env/g/K 剩 2 -> 1，skill/base/butler 剩 2 -> 1，共删 2 行）
+	n, err = s.PruneHistory(ctx, HistoryPruneOptions{Retain: 1})
+	if err != nil || n != 2 {
+		t.Fatalf("PruneHistory(Retain=1) = (%d, %v), want (2, nil)", n, err)
+	}
+}

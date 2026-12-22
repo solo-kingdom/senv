@@ -21,12 +21,16 @@ serve 与 admin CLI 不要共用同一个数据库角色，否则拿到 serve DS
 ### 条目历史：保留、归因与裁剪位置
 
 - `--history-retain N`（默认 3，0 关闭）：每条目保留最近 N 个**不同**密文版本。相同密文重推、tombstone 重推不写前像、不消耗版本（防「只持 token 即可清历史」）。
+- **不可变 `skill@*` 版本快照不进历史表**：`kind = 'skill'` 且 `key` 含 `@` 的条目本身即版本快照，写入/删除时自动跳过 `entries_history` 前像留存（活跃主条目 `skill/<grp>/<id>` 仍正常保留历史），避免裁剪旧 skill 快照时将大量密文倒灌进 `entries_history`。
 - 历史行记录 `replaced_at`（变更时刻）与操作者（push 事务内由 token 推出的 client / user id）；`senv history` 每行显示「变更时间 + 操作者」。
-- `--history-prune-mode push|admin`：默认 `push`（推送事务内裁剪，serve 角色因此需要 `entries_history` 的 DELETE）。设为 `admin` 后 serve 不再裁剪，改由 cron 执行（推荐生产；历史对 serve 成为纯追加表）：
+- `--history-prune-mode push|admin`：默认 `push`（推送事务内裁剪，serve 角色因此需要 `entries_history` 的 DELETE）。设为 `admin` 后 serve 不再裁剪，改由 cron 执行（推荐生产；历史对 serve 成为纯追加表）；`admin history-prune` 也支持按时间清理过期历史与清理存量 `skill@*` 历史：
 
 ```bash
-# 每小时把条目历史裁到每条目 10 版（admin 角色 DSN）
+# 按每条目保留版本数裁剪（admin 角色 DSN）
 0 * * * * SENV_SERVER_DSN='postgres://senv_admin:****@db/senv' /usr/local/bin/senv-server-bin admin history-prune --retain 10
+
+# 每天清理 30 天前的过期历史（可与 --retain / --purge-skill-versions 组合）
+0 3 * * * SENV_SERVER_DSN='postgres://senv_admin:****@db/senv' /usr/local/bin/senv-server-bin admin history-prune --before $(date -d '30 days ago' +%F)
 ```
 
 - 采用 `admin` 时，可把 serve 角色对 `entries_history` 与 `vault_metadata_history` 收紧为 `SELECT, INSERT`（见 `sql/roles.sql` 注释中的语句），由 `admin history-prune --retain N` 统一裁剪两张历史表。

@@ -1830,6 +1830,28 @@ func (t *skillTab) handleVersionsKey(key string) (Tab, tea.Cmd) {
 			recordAudit(mgrs, session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id+"@"+ver, true, "version remove")
 			return skillReloadMsg{toast: fmt.Sprintf("removed %s@%s", id, ver), id: id}
 		}
+	case "p":
+		id := t.versionsID
+		if id == "" {
+			return t, nil
+		}
+		mgrs := t.mgr
+		keep := skill.DefaultKeepVersions
+		return t, func() tea.Msg {
+			res, err := mgrs.Skill.PruneVersions(skill.PruneVersionsOptions{
+				IDs:  []string{id},
+				Keep: keep,
+			})
+			if err != nil {
+				recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "version prune failed")
+				return skillReloadMsg{toast: err.Error(), warn: true, id: id}
+			}
+			if res.TotalRemoved == 0 {
+				return skillReloadMsg{toast: fmt.Sprintf("%s has <= %d versions; nothing to prune", id, keep), id: id}
+			}
+			recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, true, fmt.Sprintf("version prune keep=%d removed=%d", keep, res.TotalRemoved))
+			return skillReloadMsg{toast: fmt.Sprintf("pruned %d old version(s) of %s (kept %d)", res.TotalRemoved, id, keep), id: id}
+		}
 	}
 	return t, nil
 }
@@ -2744,7 +2766,7 @@ func (t *skillTab) renderVersions() string {
 	}
 	return modalBox(t.width, t.height, "versions · "+t.versionsID,
 		strings.TrimRight(b.String(), "\n"),
-		"enter/u switch active · x apply · d delete · esc close")
+		fmt.Sprintf("enter/u switch active · x apply · d delete · p prune (keep %d) · esc close", skill.DefaultKeepVersions))
 }
 
 func (t *skillTab) renderPlan() string {

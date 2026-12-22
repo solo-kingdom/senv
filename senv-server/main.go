@@ -72,9 +72,9 @@ Commands:
                              outcome 含 OK/AUTH-FAILED/BLOCKED/RATE-LIMITED/REJECTED/ERROR/ADMIN）
   admin logs-prune --before <YYYY-MM-DD>
                              清理该日期之前的访问日志
-  admin history-prune --retain N
-                             把全部 vault 的条目历史裁剪到每条目 N 版
-                             （配合 serve --history-prune-mode admin 的 cron 使用）
+  admin history-prune [--retain N] [--before <YYYY-MM-DD>] [--purge-skill-versions]
+                             清理条目历史与 metadata 历史：可按每条目保留 N 版、按日期清理
+                             过期前像，或清理存量 skill@* 快照历史（均未指定时默认 --retain 3）
 
 Flags（serve/migrate/admin 通用）:
   --dsn    Postgres 连接串（默认取环境变量 SENV_SERVER_DSN）
@@ -371,7 +371,11 @@ func runAdmin(args []string) {
 	logsLimit := fs.Int("limit", 100, "最多显示条数")
 	historyRetain := fs.Int("retain", store.DefaultHistoryRetain,
 		"条目历史每个条目保留的版本数（admin history-prune）")
+	historyPurgeSkillVersions := fs.Bool("purge-skill-versions", false,
+		"清理 entries_history 中存量的 skill@* 版本快照历史行（admin history-prune）")
 	fs.Parse(args[1:])
+	flagSet := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { flagSet[f.Name] = true })
 
 	switch sub {
 	case "create-registration":
@@ -539,16 +543,43 @@ func runAdmin(args []string) {
 		})
 	case "history-prune":
 		requireDSN(*dsn)
-		if *historyRetain <= 0 {
-			fmt.Fprintln(os.Stderr, "用法: senv-server admin history-prune --retain N（N > 0） [--dsn ...]")
-			os.Exit(1)
+		opts := store.HistoryPruneOptions{
+			PurgeSkillVersions: *historyPurgeSkillVersions,
+		}
+		if *logsBefore != "" {
+			before, err := parseAdminDate(*logsBefore, false)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "错误: --before %q: %v\n", *logsBefore, err)
+				os.Exit(1)
+			}
+			opts.Before = &before
+		}
+		// 显式传 --retain 时严格校验 > 0；未传 --before 且未传 --purge-skill-versions 时保持旧默认 --retain 3
+		if flagSet["retain"] {
+			if *historyRetain <= 0 {
+				fmt.Fprintln(os.Stderr, "用法: senv-server admin history-prune [--retain N（N > 0）] [--before <YYYY-MM-DD>] [--purge-skill-versions] [--dsn ...]")
+				os.Exit(1)
+			}
+			opts.Retain = *historyRetain
+		} else if opts.Before == nil && !opts.PurgeSkillVersions {
+			opts.Retain = *historyRetain
 		}
 		withStore(*dsn, func(st store.Store) error {
-			n, err := st.PruneAllHistory(context.Background(), *historyRetain)
+			n, err := st.PruneHistory(context.Background(), opts)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("✓ 条目历史已裁剪到每条目 %d 版（删除 %d 行）\n", *historyRetain, n)
+			var parts []string
+			if opts.PurgeSkillVersions {
+				parts = append(parts, "存量 skill@* 历史")
+			}
+			if opts.Before != nil {
+				parts = append(parts, fmt.Sprintf("%s 之前的历史", opts.Before.Format("2006-01-02 15:04:05")))
+			}
+			if opts.Retain > 0 {
+				parts = append(parts, fmt.Sprintf("每条目保留 %d 版", opts.Retain))
+			}
+			fmt.Printf("✓ 条目历史清理完成（%s；删除 %d 行）\n", strings.Join(parts, "，"), n)
 			return nil
 		})
 	case "create-user":

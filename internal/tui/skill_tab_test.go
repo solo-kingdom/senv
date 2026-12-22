@@ -356,6 +356,45 @@ func TestSkillTabVersioningOverlayAndPinnedApply(t *testing.T) {
 	}
 }
 
+func TestSkillTabVersionsPruneKey(t *testing.T) {
+	tab, _ := newSkillTestTab(t)
+	dir := writeSkillDir(t, "prune-skill")
+	for i := 1; i <= 7; i++ {
+		if err := os.WriteFile(filepath.Join(dir, "step.txt"), []byte(strings.Repeat("x", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tab.mgr.Skill.Add(skill.AddOptions{
+			ID:              "prune-skill",
+			SourceDir:       dir,
+			KeepVersions:    0,
+			KeepVersionsSet: true,
+			Force:           i > 1,
+		}); err != nil {
+			t.Fatalf("Add v%d: %v", i, err)
+		}
+	}
+	tab = loadSkillTab(t, tab)
+	tab = skillKey(t, tab, "l")
+	tab = skillKey(t, tab, "v")
+	if tab.mode != skillModeVersions || len(tab.versionsList) != 7 {
+		t.Fatalf("versions mode=%v len=%d, want 7", tab.mode, len(tab.versionsList))
+	}
+	if !strings.Contains(tab.View(), "p prune (keep 5)") {
+		t.Fatalf("versions footer missing prune hint: %q", tab.View())
+	}
+
+	tab = flushTab(tab, func() tea.Cmd {
+		_, c := tab.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+		return c
+	}()).(*skillTab)
+	tab = loadSkillTab(t, tab)
+
+	vers, cur, err := tab.mgr.Skill.ListVersions("prune-skill")
+	if err != nil || cur != "v7" || len(vers) != skill.DefaultKeepVersions {
+		t.Fatalf("versions after TUI prune = (%+v, %q, %v), want %d versions with active v7", vers, cur, err, skill.DefaultKeepVersions)
+	}
+}
+
 func TestSkillTabUpstreamEditCheckAndPull(t *testing.T) {
 	tab, _ := newSkillTestTab(t)
 	upDir := writeSkillDir(t, "up-skill")

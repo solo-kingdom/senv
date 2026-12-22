@@ -25,10 +25,10 @@ Each skill is stored as an encrypted tar.gz archive (reading also accepts legacy
 uncompressed tar archives) and synchronized by 'senv sync'. Skill ids are unique
 across groups. Plaintext archives are limited to 1 MiB compressed (8 MiB uncompressed).
 
-Skills support versioned snapshots ('add --version/--note', 'version list|use|remove',
-and 'show/apply <id>@<version>'). Skills and groups can also declare install metadata
-(default_install, install_scope, install_path, targets). Use 'senv skill apply --default'
-for routine machine setup.`,
+Skills support versioned snapshots ('add --version/--note/--keep-versions',
+'version list|use|remove|prune', and 'show/apply <id>@<version>'). Skills and groups
+can also declare install metadata (default_install, install_scope, install_path,
+targets). Use 'senv skill apply --default' for routine machine setup.`,
 }
 
 var (
@@ -52,6 +52,7 @@ var (
 	skillAddVersion            string
 	skillAddNote               string
 	skillAddMode               string
+	skillAddKeepVersions       int
 
 	skillEditGroup              string
 	skillEditAddGroups          []string
@@ -75,7 +76,11 @@ var (
 	skillListScope         string
 	skillListJSON          bool
 	skillListTerminalWidth int
-	skillVersionListJSON   bool
+	skillVersionListJSON     bool
+	skillVersionPruneAll     bool
+	skillVersionPruneKeep    int
+	skillVersionPruneDryRun  bool
+	skillVersionPruneJSON    bool
 
 	skillGrpListJSON    bool
 	skillGrpShowJSON    bool
@@ -257,6 +262,8 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			Version:            skillAddVersion,
 			Note:               skillAddNote,
 			StorageMode:        skillAddMode,
+			KeepVersions:       skillAddKeepVersions,
+			KeepVersionsSet:    cmd != nil && cmd.Flags().Changed("keep-versions"),
 			Force:              skillForce,
 		})
 		if err != nil {
@@ -917,7 +924,7 @@ var skillShowCmd = &cobra.Command{
 
 var skillVersionCmd = &cobra.Command{
 	Use:   "version",
-	Short: "Manage skill version snapshots (list, use, remove)",
+	Short: "Manage skill version snapshots (list, use, remove, prune)",
 }
 
 func parseSkillVersionArgs(args []string) (id, version string, err error) {
@@ -1044,6 +1051,70 @@ var skillVersionRemoveCmd = &cobra.Command{
 		}
 		auditOp(session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id+"@"+ver, true, "version remove")
 		fmt.Fprintf(cmd.OutOrStdout(), "✓ Removed version %s of skill %s (active: %s)\n", ver, entry.ID, entry.CurrentVersion)
+		return nil
+	},
+}
+
+var skillVersionPruneCmd = &cobra.Command{
+	Use:   "prune [id...]",
+	Short: "Prune old version snapshots, keeping the latest N versions",
+	Long: `Remove old bundled skill version snapshots while always keeping the active
+version and the most recent --keep versions (default 5). Pass one or more
+skill IDs, or --all to prune every bundled skill in the vault.`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if skillVersionPruneAll && len(args) > 0 {
+			return fmt.Errorf("cannot specify both --all and skill IDs")
+		}
+		if !skillVersionPruneAll && len(args) == 0 {
+			return fmt.Errorf("specify one or more skill IDs or pass --all")
+		}
+		mgr, err := getSkillManager()
+		if err != nil {
+			return err
+		}
+		res, err := mgr.PruneVersions(skill.PruneVersionsOptions{
+			IDs:    args,
+			All:    skillVersionPruneAll,
+			Keep:   skillVersionPruneKeep,
+			DryRun: skillVersionPruneDryRun,
+		})
+		if err != nil {
+			if !skillVersionPruneDryRun {
+				auditOp(session.AuditOpSkill, "skill:version-prune", false, "version prune 失败")
+			}
+			return err
+		}
+		if !skillVersionPruneDryRun && res.TotalRemoved > 0 {
+			target := "skill:all"
+			if len(args) == 1 {
+				target = "skill:" + args[0]
+			}
+			auditOp(session.AuditOpSkill, target, true, fmt.Sprintf("version prune keep=%d removed=%d", res.Keep, res.TotalRemoved))
+		}
+		if skillVersionPruneJSON {
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		out := cmd.OutOrStdout()
+		if res.TotalRemoved == 0 {
+			fmt.Fprintf(out, "Nothing to prune (all target skills have <= %d version snapshots)\n", res.Keep)
+			return nil
+		}
+		verb := "Pruned"
+		if res.DryRun {
+			verb = "Would prune"
+		}
+		for _, sr := range res.Skills {
+			summary := strings.Join(sr.Removed, ", ")
+			if len(sr.Removed) > 5 {
+				summary = fmt.Sprintf("%s ... %s", strings.Join(sr.Removed[:3], ", "), sr.Removed[len(sr.Removed)-1])
+			}
+			fmt.Fprintf(out, "  %s [%s]: %d version(s) (%s), keep %d (active %s), ~%d B\n",
+				sr.ID, sr.Group, len(sr.Removed), summary, sr.KeptCount, sr.ActiveVersion, sr.FreedBytes)
+		}
+		fmt.Fprintf(out, "✓ %s %d version snapshot(s) across %d skill(s) (~%d B)\n",
+			verb, res.TotalRemoved, len(res.Skills), res.TotalFreedBytes)
 		return nil
 	},
 }
@@ -1437,7 +1508,7 @@ func init() {
 	skillCmd.AddCommand(skillAddCmd, skillEditCmd, skillListCmd, skillShowCmd, skillRemoveCmd, skillGroupCmd, skillVersionCmd, skillApplyCmd, skillUnapplyCmd)
 	skillGroupCmd.AddCommand(skillGroupListCmd, skillGroupShowCmd, skillGroupAddCmd, skillGroupEditCmd, skillGroupDeleteCmd, skillGroupMemberCmd)
 	skillGroupMemberCmd.AddCommand(skillGroupMemberAddCmd, skillGroupMemberRemoveCmd, skillGroupMemberSetCmd)
-	skillVersionCmd.AddCommand(skillVersionListCmd, skillVersionUseCmd, skillVersionRemoveCmd)
+	skillVersionCmd.AddCommand(skillVersionListCmd, skillVersionUseCmd, skillVersionRemoveCmd, skillVersionPruneCmd)
 
 	for _, c := range []*cobra.Command{skillApplyCmd, skillUnapplyCmd} {
 		c.Flags().StringArrayVar(&skillApplyGroups, "group", nil, "every skill in these group(s) (repeatable / comma-separated)")
@@ -1472,6 +1543,7 @@ func init() {
 	skillAddCmd.Flags().StringVar(&skillAddVersion, "version", "", "explicit version label (overrides SKILL.md frontmatter)")
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
 	skillAddCmd.Flags().StringVar(&skillAddMode, "mode", "", "storage mode: bundled (default, encrypted in vault) or external (remote upstream pointer, not stored in vault)")
+	skillAddCmd.Flags().IntVar(&skillAddKeepVersions, "keep-versions", skill.DefaultKeepVersions, "max version snapshots to keep per skill (0 keeps all)")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
 	skillAddCmd.MarkFlagsOneRequired("source", "upstream")
 
@@ -1507,6 +1579,11 @@ func init() {
 
 	skillVersionListCmd.Flags().BoolVar(&skillVersionListJSON, "json", false, "output as JSON")
 	addRefreshFlag(skillVersionListCmd)
+
+	skillVersionPruneCmd.Flags().BoolVar(&skillVersionPruneAll, "all", false, "prune all bundled skills in the vault")
+	skillVersionPruneCmd.Flags().IntVar(&skillVersionPruneKeep, "keep", skill.DefaultKeepVersions, "number of latest version snapshots to keep per skill (always includes active)")
+	skillVersionPruneCmd.Flags().BoolVar(&skillVersionPruneDryRun, "dry-run", false, "preview versions to remove without deleting anything")
+	skillVersionPruneCmd.Flags().BoolVar(&skillVersionPruneJSON, "json", false, "output as JSON")
 
 	skillGroupAddCmd.Flags().StringVar(&skillGrpDescription, "description", "", "group description (required)")
 	skillGroupAddCmd.Flags().BoolVar(&skillGrpDefault, "default-install", false, "group default for 'skill apply --default'")

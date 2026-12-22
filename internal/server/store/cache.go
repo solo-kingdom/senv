@@ -376,6 +376,11 @@ func (c *cachedStore) PruneAllHistory(ctx context.Context, retain int) (int64, e
 	return c.inner.PruneAllHistory(ctx, retain)
 }
 
+// PruneHistory 透传（admin CLI 低频路径）
+func (c *cachedStore) PruneHistory(ctx context.Context, opts HistoryPruneOptions) (int64, error) {
+	return c.inner.PruneHistory(ctx, opts)
+}
+
 // ListHistory 透传：低频只读路径，收益不值得缓存
 func (c *cachedStore) ListHistory(ctx context.Context, userID int64, vault string, f HistoryFilter) ([]HistoryVersion, error) {
 	return c.inner.ListHistory(ctx, userID, vault, f)

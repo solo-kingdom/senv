@@ -189,6 +189,8 @@ type Store interface {
 	SetHistoryPrune(prune bool)
 	// PruneAllHistory 把所有 vault 的条目历史裁剪到最近 retain 版（admin 用）
 	PruneAllHistory(ctx context.Context, retain int) (int64, error)
+	// PruneHistory 按选项裁剪所有 vault 的条目历史与 metadata 历史（支持 retain / before / 清理存量 skill@* 历史）
+	PruneHistory(ctx context.Context, opts HistoryPruneOptions) (int64, error)
 	ListHistory(ctx context.Context, userID int64, vault string, f HistoryFilter) ([]HistoryVersion, error)
 }
 
