@@ -230,6 +230,13 @@ func writeSyncSuccessReport(out io.Writer, res *provider.SyncResult) {
 	if res.Pull.Applied > 0 || res.Pull.MetadataUpdated {
 		fmt.Fprintf(out, "✓ 拉取 %d 条远端更改\n", res.Pull.Applied)
 	}
+	if len(res.Pull.AppliedSkills) > 0 {
+		ids := strings.Join(res.Pull.AppliedSkills, ", ")
+		applyArgs := strings.Join(res.Pull.AppliedSkills, " ")
+		fmt.Fprintf(out, "  提示：拉取到 skill 更新（%s），可执行 senv skill apply %s 或 senv skill apply --default 对齐本机副本\n", ids, applyArgs)
+	} else if res.Pull.SkillIndexUpdated {
+		fmt.Fprintln(out, "  提示：skill 索引（skill_index）已更新，可执行 senv skill apply --default 对齐本机副本")
+	}
 	if res.Pull.SkippedDirty > 0 {
 		fmt.Fprintf(out, "  （%d 条本地待推送条目跳过覆盖，由推送阶段判定）\n", res.Pull.SkippedDirty)
 	}

@@ -1146,12 +1146,24 @@ func (t *skillTab) submitAdd(values map[string]string) tea.Cmd {
 		if mgrs.Skill == nil {
 			return skillReloadMsg{toast: "skill manager unavailable", warn: true}
 		}
+		var brokenLinks []skill.BrokenLink
+		opts.OnBrokenLinks = func(links []skill.BrokenLink) {
+			brokenLinks = append(brokenLinks, links...)
+		}
 		entry, err := mgrs.Skill.Add(opts)
 		if err != nil {
 			recordAudit(mgrs, session.AuditOpSkill, "skill:"+id, false, "add failed")
 			return skillReloadMsg{toast: err.Error(), warn: true}
 		}
 		recordAudit(mgrs, session.AuditOpSkill, "skill:"+entry.NormalizedGroup()+":"+id, true, "add")
+		if len(brokenLinks) > 0 {
+			first := brokenLinks[0]
+			return skillReloadMsg{
+				toast: fmt.Sprintf("added %s (warn: %d broken link(s), e.g. %s:%d -> %s)", id, len(brokenLinks), first.Doc, first.Line, first.Target),
+				warn:  true,
+				id:    id,
+			}
+		}
 		return skillReloadMsg{toast: "added " + id, id: id}
 	}
 }

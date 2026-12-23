@@ -53,6 +53,7 @@ var (
 	skillAddNote               string
 	skillAddMode               string
 	skillAddKeepVersions       int
+	skillAddStrictLinks        bool
 
 	skillEditGroup              string
 	skillEditAddGroups          []string
@@ -265,6 +266,14 @@ Use --force to replace an existing skill's archive; omitted metadata flags
 			KeepVersions:       skillAddKeepVersions,
 			KeepVersionsSet:    cmd != nil && cmd.Flags().Changed("keep-versions"),
 			Force:              skillForce,
+			StrictLinks:        skillAddStrictLinks,
+			OnBrokenLinks: func(broken []skill.BrokenLink) {
+				var errOut io.Writer = os.Stderr
+				if cmd != nil {
+					errOut = cmd.ErrOrStderr()
+				}
+				fmt.Fprintf(errOut, "warning: %s\n", skill.FormatBrokenLinks(id, broken))
+			},
 		})
 		if err != nil {
 			auditOp(session.AuditOpSkill, "skill:"+id, false, "add 失败")
@@ -1544,6 +1553,7 @@ func init() {
 	skillAddCmd.Flags().StringVar(&skillAddNote, "note", "", "short release note for this version")
 	skillAddCmd.Flags().StringVar(&skillAddMode, "mode", "", "storage mode: bundled (default, encrypted in vault) or external (remote upstream pointer, not stored in vault)")
 	skillAddCmd.Flags().IntVar(&skillAddKeepVersions, "keep-versions", skill.DefaultKeepVersions, "max version snapshots to keep per skill (0 keeps all)")
+	skillAddCmd.Flags().BoolVar(&skillAddStrictLinks, "strict-links", false, "fail if relative Markdown links inside the skill are broken")
 	skillAddCmd.Flags().BoolVar(&skillForce, "force", false, "replace an existing skill or version snapshot")
 	skillAddCmd.MarkFlagsOneRequired("source", "upstream")
 

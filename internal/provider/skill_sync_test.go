@@ -143,6 +143,12 @@ func TestPullAppliesSkill(t *testing.T) {
 	if res.Pull.Applied != 2 {
 		t.Fatalf("pull applied = %d, want 2", res.Pull.Applied)
 	}
+	if len(res.Pull.AppliedSkills) != 1 || res.Pull.AppliedSkills[0] != "demo" {
+		t.Fatalf("pull AppliedSkills = %v, want [demo]", res.Pull.AppliedSkills)
+	}
+	if !res.Pull.SkillIndexUpdated {
+		t.Fatalf("pull SkillIndexUpdated = false, want true")
+	}
 	for _, tc := range []struct{ kind, grp, key, want string }{
 		{KindSkill, "work", "demo", "skill-blob"},
 		{KindSkillIndex, "", "", `{"skills":{}}`},

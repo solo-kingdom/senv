@@ -89,6 +89,10 @@ type AddOptions struct {
 	KeepVersionsSet bool
 	// Force 允许替换已存在的同 id skill 或同版本号快照（CreatedAt 与未传入的元数据保留）。
 	Force bool
+	// StrictLinks 为 true 时，包内运行时 Markdown 存在失效相对链接则拒绝入库。
+	StrictLinks bool
+	// OnBrokenLinks 在非严格模式下检出包内断链时触发（由 CLI/TUI 输出告警）。
+	OnBrokenLinks func([]BrokenLink)
 }
 
 // EditOptions 是 Edit 的参数（只修改索引元数据，不解包重打 tar；改组时迁移密文；--mode 时支持 bundled <-> external 互转）。
@@ -308,6 +312,14 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 		if err != nil {
 			return nil, err
 		}
+		if broken := CheckFilesRelativeLinks(fetchedTree.Files); len(broken) > 0 {
+			if opts.StrictLinks {
+				return nil, fmt.Errorf("%s", FormatBrokenLinks(opts.ID, broken))
+			}
+			if opts.OnBrokenLinks != nil {
+				opts.OnBrokenLinks(broken)
+			}
+		}
 		if cacheDir, cerr := ResolveExternalCacheDir(fetchOpts); cerr == nil {
 			if _, werr := WriteExternalCache(cacheDir, opts.ID, fetchedTree.SubtreeSHA256, fetchedTree.Files, fetchedTree.ExecModes); werr != nil {
 				return nil, werr
@@ -416,6 +428,15 @@ func (m *Manager) Add(opts AddOptions) (*storage.SkillEntry, error) {
 		}
 	default:
 		return nil, fmt.Errorf("either --source or --upstream is required")
+	}
+
+	if broken, lerr := CheckArchiveRelativeLinks(archive); lerr == nil && len(broken) > 0 {
+		if opts.StrictLinks {
+			return nil, fmt.Errorf("%s", FormatBrokenLinks(opts.ID, broken))
+		}
+		if opts.OnBrokenLinks != nil {
+			opts.OnBrokenLinks(broken)
+		}
 	}
 
 	var result *storage.SkillEntry

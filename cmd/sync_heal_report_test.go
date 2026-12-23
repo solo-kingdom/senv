@@ -31,3 +31,43 @@ func TestSyncSuccessReportNoOpUnchanged(t *testing.T) {
 		t.Errorf("no-op output changed: %q", out)
 	}
 }
+
+func TestSyncSuccessReportSkillApplyHint(t *testing.T) {
+	var b strings.Builder
+	writeSyncSuccessReport(&b, &provider.SyncResult{
+		Pull: &provider.PullResult{
+			Applied:           2,
+			AppliedSkills:     []string{"feg-ml-ops", "taskrail"},
+			SkillIndexUpdated: true,
+		},
+		Push: &provider.PushResult{},
+	})
+	out := b.String()
+	if !strings.Contains(out, "拉取到 skill 更新（feg-ml-ops, taskrail）") {
+		t.Errorf("missing applied skills hint: %q", out)
+	}
+	if !strings.Contains(out, "senv skill apply feg-ml-ops taskrail") {
+		t.Errorf("missing apply command hint: %q", out)
+	}
+
+	b.Reset()
+	writeSyncSuccessReport(&b, &provider.SyncResult{
+		Pull: &provider.PullResult{
+			Applied:           1,
+			SkillIndexUpdated: true,
+		},
+		Push: &provider.PushResult{},
+	})
+	if out := b.String(); !strings.Contains(out, "skill_index") || !strings.Contains(out, "senv skill apply --default") {
+		t.Errorf("missing skill_index hint: %q", out)
+	}
+
+	b.Reset()
+	writeSyncSuccessReport(&b, &provider.SyncResult{
+		Pull: &provider.PullResult{Applied: 1},
+		Push: &provider.PushResult{},
+	})
+	if out := b.String(); strings.Contains(out, "skill apply") {
+		t.Errorf("unexpected skill hint when no skill updated: %q", out)
+	}
+}

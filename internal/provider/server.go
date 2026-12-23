@@ -528,13 +528,15 @@ func dirtyIDs(dirty []Entry) map[string]bool {
 
 // PullResult 汇总一次 pull 的结果
 type PullResult struct {
-	Applied          int // 落盘的条目数
-	SkippedDirty     int // 因本地有未推送改动而跳过的条目数
-	RemoteCandidates []Entry
-	MetadataUpdated  bool // metadata 是否被远端版本更新
-	MetadataHealed   bool // 假冲突自愈：快照哈希失真但两端字节一致
-	MetadataConflict bool // metadata 两端均已修改
-	LatestRevision   int64
+	Applied           int // 落盘的条目数
+	SkippedDirty      int // 因本地有未推送改动而跳过的条目数
+	RemoteCandidates  []Entry
+	MetadataUpdated   bool     // metadata 是否被远端版本更新
+	MetadataHealed    bool     // 假冲突自愈：快照哈希失真但两端字节一致
+	MetadataConflict  bool     // metadata 两端均已修改
+	AppliedSkills     []string // 本次落盘更新的 bundled skill ID（去重排序，不含删除）
+	SkillIndexUpdated bool     // 本次拉取更新了 skill_index.json（含 external 指针与安装策略变更）
+	LatestRevision    int64
 }
 
 // pull 增量拉取并落盘，拆为三段执行（网络阶段移出 vault 锁，见 change
@@ -725,6 +727,7 @@ func (p *ServerProvider) pullApplyLocked(st *syncState, remote []Entry, latest i
 	toApply := make([]Entry, 0, len(remote))
 	// 本次合法消失的条目（远端 tombstone），供状态防退化护栏放行。
 	removed := make(map[string]bool)
+	appliedSkillSet := make(map[string]bool)
 	for _, e := range remote {
 		id := entryID(e.Kind, e.Grp, e.Key)
 		if dirty[id] {
@@ -750,12 +753,30 @@ func (p *ServerProvider) pullApplyLocked(st *syncState, remote []Entry, latest i
 		}
 		toApply = append(toApply, e)
 		res.Applied++
+		if !e.Deleted {
+			switch e.Kind {
+			case KindSkill:
+				skillID := strings.SplitN(e.Key, "@", 2)[0]
+				if skillID != "" {
+					appliedSkillSet[skillID] = true
+				}
+			case KindSkillIndex:
+				res.SkillIndexUpdated = true
+			}
+		}
 		if e.Deleted {
 			delete(st.Entries, id)
 			removed[id] = true
 		} else {
 			st.Entries[id] = syncEntryState{Revision: e.Revision, Hash: hashBytes(e.Ciphertext)}
 		}
+	}
+	if len(appliedSkillSet) > 0 {
+		res.AppliedSkills = make([]string, 0, len(appliedSkillSet))
+		for skillID := range appliedSkillSet {
+			res.AppliedSkills = append(res.AppliedSkills, skillID)
+		}
+		sort.Strings(res.AppliedSkills)
 	}
 	// Backfill persisted stat for existing clean entries so future CLI runs skip root.Read.
 	for id, se := range st.Entries {
