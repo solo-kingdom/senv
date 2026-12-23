@@ -392,7 +392,7 @@ func TestApplyVersionedOwnedMetaUpgradeAndDrift(t *testing.T) {
 		t.Fatalf("apply v1: %v", err)
 	}
 	meta, ok, err := ReadOwnedMeta(results[0].Target)
-	if err != nil || !ok || meta.Version != "v1" || meta.ID != "demo" || meta.SHA256 == "" {
+	if err != nil || !ok || meta.Version != "v1" || meta.ID != "demo" || meta.Mode != "bundled" || meta.Upstream != "" || meta.SHA256 == "" {
 		t.Fatalf("ReadOwnedMeta = (%+v, %v, %v)", meta, ok, err)
 	}
 

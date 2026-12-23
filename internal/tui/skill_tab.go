@@ -82,6 +82,7 @@ type skillPlanEntry struct {
 	Version    string
 	ExtraInfo  string
 	IsExternal bool
+	Upstream   string
 	CacheDir   string
 	SHA256     string
 	Items      []skill.PlanItem
@@ -2333,6 +2334,7 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 					Version:    up.LastSyncedVersion,
 					ExtraInfo:  entry.ExtraInfo,
 					IsExternal: true,
+					Upstream:   up.Source,
 					CacheDir:   cacheDir,
 					SHA256:     up.LastSyncedSHA256,
 					Items:      items,
@@ -2369,6 +2371,7 @@ func (t *skillTab) enterPlanForVersion(kind string, all bool, version string) (T
 							Version:    u.LastSyncedVersion,
 							ExtraInfo:  ent.ExtraInfo,
 							IsExternal: true,
+							Upstream:   u.Source,
 							CacheDir:   dir,
 							SHA256:     u.LastSyncedSHA256,
 							Items:      items,
@@ -2524,6 +2527,7 @@ func buildTUIApplyPlanEntry(ctx context.Context, mgr *skill.Manager, applier *sk
 			Version:    up.LastSyncedVersion,
 			ExtraInfo:  ent.ExtraInfo,
 			IsExternal: true,
+			Upstream:   up.Source,
 			CacheDir:   dir,
 			SHA256:     up.LastSyncedSHA256,
 			Items:      items,
@@ -2628,6 +2632,7 @@ func (t *skillTab) executePlan() tea.Cmd {
 					sha := pe.SHA256
 					extra := pe.ExtraInfo
 					ver := pe.Version
+					upstream := pe.Upstream
 					if dir == "" {
 						var ent *storage.SkillEntry
 						ent, dir, err = mgrs.Skill.EnsureExternalCached(context.Background(), pe.ID, fetchOpts)
@@ -2636,12 +2641,15 @@ func (t *skillTab) executePlan() tea.Cmd {
 							sha = up.LastSyncedSHA256
 							extra = ent.ExtraInfo
 							ver = up.LastSyncedVersion
+							upstream = up.Source
 						}
 					}
 					if err == nil {
 						results, err = applier.ApplyDirWithOptions(pe.ID, dir, sha, skill.ApplyOptions{
 							ExtraInfo: extra,
 							Version:   ver,
+							Mode:      "external",
+							Upstream:  upstream,
 						})
 					}
 				} else {
@@ -2659,6 +2667,7 @@ func (t *skillTab) executePlan() tea.Cmd {
 						results, err = applier.ApplyWithOptions(pe.ID, archive, skill.ApplyOptions{
 							ExtraInfo: entry.ExtraInfo,
 							Version:   targetVer,
+							Mode:      "bundled",
 						})
 					}
 				}

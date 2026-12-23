@@ -28,6 +28,8 @@ const OwnedMarker = ".senv-owned"
 type OwnedMeta struct {
 	ID        string    `json:"id"`
 	Version   string    `json:"version,omitempty"`
+	Mode      string    `json:"mode,omitempty"`
+	Upstream  string    `json:"upstream,omitempty"`
 	SHA256    string    `json:"sha256,omitempty"`
 	AppliedAt time.Time `json:"applied_at,omitempty"`
 }
@@ -188,6 +190,8 @@ type PlanItem struct {
 type ApplyOptions struct {
 	ExtraInfo string
 	Version   string
+	Mode      string
+	Upstream  string
 	// Adopt 允许把目标位置已存在且无 .senv-owned 标记的普通目录先备份再接管为 senv 托管目录；
 	// 符号链接与非目录目标无论 Adopt 是否开启仍一律 skip-conflict。
 	Adopt bool
@@ -238,6 +242,8 @@ type expanded struct {
 	isExternal bool
 	extra      string
 	version    string
+	mode       string
+	upstream   string
 	sha256     string
 }
 
@@ -270,12 +276,14 @@ func prepare(id string, archive []byte, opts ApplyOptions) (*expanded, error) {
 	trimmedExtra := strings.TrimSpace(opts.ExtraInfo)
 	sum := sha256.Sum256(archive)
 	ex := &expanded{
-		id:      id,
-		tree:    map[string]treeNode{},
-		bytes:   tarBytes,
-		extra:   trimmedExtra,
-		version: strings.TrimSpace(opts.Version),
-		sha256:  hex.EncodeToString(sum[:]),
+		id:       id,
+		tree:     map[string]treeNode{},
+		bytes:    tarBytes,
+		extra:    trimmedExtra,
+		version:  strings.TrimSpace(opts.Version),
+		mode:     strings.TrimSpace(opts.Mode),
+		upstream: strings.TrimSpace(opts.Upstream),
+		sha256:   hex.EncodeToString(sum[:]),
 	}
 	tr := tar.NewReader(bytes.NewReader(tarBytes))
 	for {
@@ -344,12 +352,18 @@ func prepareDir(id, srcDir, contentSHA256 string, opts ApplyOptions) (*expanded,
 	if gotName != id {
 		return nil, fmt.Errorf("%s frontmatter name %q does not match skill id %q", SkillFileName, gotName, id)
 	}
+	mode := strings.TrimSpace(opts.Mode)
+	if mode == "" {
+		mode = "external"
+	}
 	return &expanded{
 		id:         id,
 		srcDir:     srcDir,
 		isExternal: true,
 		extra:      strings.TrimSpace(opts.ExtraInfo),
 		version:    strings.TrimSpace(opts.Version),
+		mode:       mode,
+		upstream:   strings.TrimSpace(opts.Upstream),
 		sha256:     strings.TrimSpace(contentSHA256),
 	}, nil
 }
@@ -678,10 +692,20 @@ func (a *Applier) install(ex *expanded, item PlanItem) (backup string, err error
 		}
 	}
 	var ownedBytes []byte
-	if ex.version != "" || ex.isExternal {
+	if ex.version != "" || ex.isExternal || ex.mode != "" || ex.upstream != "" {
+		mode := ex.mode
+		if mode == "" {
+			if ex.isExternal {
+				mode = "external"
+			} else if ex.version != "" {
+				mode = "bundled"
+			}
+		}
 		meta := OwnedMeta{
 			ID:        ex.id,
 			Version:   ex.version,
+			Mode:      mode,
+			Upstream:  ex.upstream,
 			SHA256:    ex.sha256,
 			AppliedAt: a.Now().UTC(),
 		}

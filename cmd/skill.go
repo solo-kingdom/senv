@@ -1886,6 +1886,7 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 		srcDir     string
 		sha256     string
 		version    string
+		upstream   string
 		isExternal bool
 	}
 	payloads := map[string]applyPayload{}
@@ -1917,6 +1918,8 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 					items, planErr = tgt.applier.PlanDirWithOptions(id, cacheDir, up.LastSyncedSHA256, skill.ApplyOptions{
 						ExtraInfo: tgt.entry.ExtraInfo,
 						Version:   up.LastSyncedVersion,
+						Mode:      "external",
+						Upstream:  up.Source,
 						Adopt:     skillApplyAdopt,
 					})
 					if planErr == nil {
@@ -1924,6 +1927,7 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 							srcDir:     cacheDir,
 							sha256:     up.LastSyncedSHA256,
 							version:    up.LastSyncedVersion,
+							upstream:   up.Source,
 							isExternal: true,
 						}
 					}
@@ -1937,6 +1941,7 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 				items, planErr = tgt.applier.PlanWithOptions(id, archive, skill.ApplyOptions{
 					ExtraInfo: tgt.entry.ExtraInfo,
 					Version:   targetVer,
+					Mode:      "bundled",
 					Adopt:     skillApplyAdopt,
 				})
 				if planErr == nil {
@@ -2002,12 +2007,15 @@ func runSkillApply(cmd *cobra.Command, args []string) error {
 			results, err = tgt.applier.ApplyDirWithOptions(id, pl.srcDir, pl.sha256, skill.ApplyOptions{
 				ExtraInfo: tgt.entry.ExtraInfo,
 				Version:   pl.version,
+				Mode:      "external",
+				Upstream:  pl.upstream,
 				Adopt:     skillApplyAdopt,
 			})
 		} else {
 			results, err = tgt.applier.ApplyWithOptions(id, pl.data, skill.ApplyOptions{
 				ExtraInfo: tgt.entry.ExtraInfo,
 				Version:   pl.version,
+				Mode:      "bundled",
 				Adopt:     skillApplyAdopt,
 			})
 		}
