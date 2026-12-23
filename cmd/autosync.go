@@ -34,20 +34,24 @@ func isStrictSync() bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
+// isServerAutoSyncEnabled 只读检查 settings.json 是否启用了 server provider 自动同步，
+// 不构造 HTTP client，也不触发网络请求。
+func isServerAutoSyncEnabled() bool {
+	settings, err := getStorage().LoadSettings()
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(settings.Provider.Type), provider.TypeServer) {
+		return false
+	}
+	return settings.Provider.AutoSync == nil || *settings.Provider.AutoSync
+}
+
 // getAutoSyncServerProvider returns nil when automatic sync cannot run. The
 // settings check happens before provider.New, so git mode and auto_sync=false
 // never construct an HTTP client.
 func getAutoSyncServerProvider() (*provider.ServerProvider, error) {
-	settings, err := getStorage().LoadSettings()
-	if err != nil {
-		// Missing/corrupt settings already have the CLI's git-default behavior;
-		// automatic sync must not make read commands noisier.
-		return nil, nil
-	}
-	if !strings.EqualFold(strings.TrimSpace(settings.Provider.Type), provider.TypeServer) {
-		return nil, nil
-	}
-	if settings.Provider.AutoSync != nil && !*settings.Provider.AutoSync {
+	if !isServerAutoSyncEnabled() {
 		return nil, nil
 	}
 

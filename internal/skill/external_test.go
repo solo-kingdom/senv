@@ -476,3 +476,184 @@ func TestExternalMode_CheckAndPullUpstreamAndConstraints(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified")
 }
+
+func TestFormatExternalChangeSummary(t *testing.T) {
+	cases := []struct {
+		name      string
+		prevFP    string
+		newFP     string
+		prevSHA   string
+		newSHA    string
+		diff      ArchiveDiff
+		wantParts []string
+		forbid    []string
+	}{
+		{
+			name:    "github pointer and tree changed without cached diff",
+			prevFP:  "7d0e1a6111111111111111111111111111111111",
+			newFP:   "c278f33222222222222222222222222222222222",
+			prevSHA: "aaaaaaa000000000000000000000000000000000000000000000000000000000",
+			newSHA:  "bbbbbbb000000000000000000000000000000000000000000000000000000000",
+			wantParts: []string{
+				"pointer: 7d0e1a6 -> c278f33",
+				"tree sha256 changed (aaaaaaa -> bbbbbbb)",
+			},
+			forbid: []string{"+0 ~0 -0"},
+		},
+		{
+			name:    "github pointer and tree changed with cached diff",
+			prevFP:  "7d0e1a6111111111111111111111111111111111",
+			newFP:   "c278f33222222222222222222222222222222222",
+			prevSHA: "aaaaaaa000000000000000000000000000000000000000000000000000000000",
+			newSHA:  "bbbbbbb000000000000000000000000000000000000000000000000000000000",
+			diff:    ArchiveDiff{Modified: []string{"SKILL.md"}},
+			wantParts: []string{
+				"pointer: 7d0e1a6 -> c278f33",
+				"tree sha256 changed (aaaaaaa -> bbbbbbb)",
+				"+0 ~1 -0",
+			},
+		},
+		{
+			name:    "pointer changed but tree unchanged",
+			prevFP:  "7d0e1a6111111111111111111111111111111111",
+			newFP:   "c278f33222222222222222222222222222222222",
+			prevSHA: "aaaaaaa000000000000000000000000000000000000000000000000000000000",
+			newSHA:  "aaaaaaa000000000000000000000000000000000000000000000000000000000",
+			wantParts: []string{
+				"pointer: 7d0e1a6 -> c278f33",
+				"tree sha256 unchanged",
+			},
+			forbid: []string{"+0 ~0 -0"},
+		},
+		{
+			name:    "http upstream without fingerprint",
+			prevSHA: "1111111000000000000000000000000000000000000000000000000000000000",
+			newSHA:  "2222222000000000000000000000000000000000000000000000000000000000",
+			wantParts: []string{
+				"tree sha256 changed (1111111 -> 2222222)",
+			},
+			forbid: []string{"pointer:", "+0 ~0 -0"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatExternalChangeSummary(tc.prevFP, tc.newFP, tc.prevSHA, tc.newSHA, tc.diff)
+			for _, want := range tc.wantParts {
+				if !strings.Contains(got, want) {
+					t.Errorf("summary %q missing %q", got, want)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(got, bad) {
+					t.Errorf("summary %q must not contain %q", got, bad)
+				}
+			}
+		})
+	}
+
+	// bundled 模式仍保持标准文件计数格式
+	bundledChk := &UpstreamCheckResult{StorageMode: storage.SkillStorageBundled, Diff: ArchiveDiff{Added: []string{"a.md"}}}
+	if got := bundledChk.ChangeSummary(); got != "+1 ~0 -0" {
+		t.Fatalf("bundled ChangeSummary() = %q, want +1 ~0 -0", got)
+	}
+}
+
+func TestExternalMode_CheckAndPullSummaryWithoutAndWithCache(t *testing.T) {
+	mgr, _, cacheDir := setupExternalSkillManager(t)
+
+	sha := "7d0e1a6000000000000000000000000000000000"
+	content := "---\nname: session-wrap\n---\n# v1\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/org/skills/commits/HEAD":
+			_, _ = w.Write([]byte(sha))
+		case "/repos/org/skills/tarball/" + sha:
+			tb := makeTestTarGz(t, []testTarEntry{
+				{name: "skills-main/"},
+				{name: "skills-main/session-wrap/"},
+				{name: "skills-main/session-wrap/SKILL.md", body: content},
+			})
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(tb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	newFetch := func() FetchOptions {
+		return FetchOptions{
+			HTTPClient:    srv.Client(),
+			GitHubAPIBase: srv.URL,
+			CacheDir:      cacheDir,
+			Cache:         NewUpstreamFetchCache(),
+		}
+	}
+
+	entry, err := mgr.Add(AddOptions{
+		ID:          "session-wrap",
+		Group:       "public",
+		StorageMode: storage.SkillStorageExternal,
+		Upstream:    "github://org/skills/session-wrap",
+		Fetch:       newFetch(),
+	})
+	if err != nil {
+		t.Fatalf("add external: %v", err)
+	}
+	up, _ := entry.ExternalUpstream()
+
+	// 清空旧版本缓存，模拟跨机拉取场景
+	_ = os.RemoveAll(ExternalCacheTreeDir(cacheDir, up.LastSyncedSHA256))
+
+	sha = "c278f33000000000000000000000000000000000"
+	content = "---\nname: session-wrap\n---\n# v2\n"
+
+	chk, err := mgr.CheckUpstream(context.Background(), "session-wrap", newFetch())
+	if err != nil {
+		t.Fatalf("CheckUpstream: %v", err)
+	}
+	if !chk.IsExternal() {
+		t.Fatalf("expected external check result, got StorageMode=%q", chk.StorageMode)
+	}
+	if chk.CurrentVersion != "7d0e1a6" || chk.NextVersion != "c278f33" {
+		t.Fatalf("unexpected version transition: %q -> %q", chk.CurrentVersion, chk.NextVersion)
+	}
+	if !chk.Diff.Empty() {
+		t.Fatalf("expected empty file diff when old cache is absent, got %+v", chk.Diff)
+	}
+	chkSummary := chk.ChangeSummary()
+	if !strings.Contains(chkSummary, "pointer: 7d0e1a6 -> c278f33") ||
+		!strings.Contains(chkSummary, "tree sha256 changed") ||
+		strings.Contains(chkSummary, "+0 ~0 -0") {
+		t.Fatalf("unexpected uncached check summary: %q", chkSummary)
+	}
+
+	pullRes, err := mgr.PullUpstream(context.Background(), "session-wrap", PullOptions{Fetch: newFetch(), Prepared: chk})
+	if err != nil || !pullRes.Updated {
+		t.Fatalf("PullUpstream: res=%+v err=%v", pullRes, err)
+	}
+	if !pullRes.IsExternal() {
+		t.Fatalf("expected external pull result")
+	}
+	pullSummary := pullRes.ChangeSummary()
+	if !strings.Contains(pullSummary, "pointer: 7d0e1a6 -> c278f33") ||
+		!strings.Contains(pullSummary, "tree sha256 changed") ||
+		strings.Contains(pullSummary, "+0 ~0 -0") {
+		t.Fatalf("unexpected uncached pull summary: %q", pullSummary)
+	}
+
+	// 上次 pull 已写入新缓存；再推进一个 commit，此时应带精准文件 diff (+0 ~1 -0)
+	sha = "9f8e7d6000000000000000000000000000000000"
+	content = "---\nname: session-wrap\n---\n# v3\n"
+	chk2, err := mgr.CheckUpstream(context.Background(), "session-wrap", newFetch())
+	if err != nil {
+		t.Fatalf("second CheckUpstream: %v", err)
+	}
+	chk2Summary := chk2.ChangeSummary()
+	if !strings.Contains(chk2Summary, "pointer: c278f33 -> 9f8e7d6") ||
+		!strings.Contains(chk2Summary, "tree sha256 changed") ||
+		!strings.Contains(chk2Summary, "+0 ~1 -0") {
+		t.Fatalf("unexpected cached check summary: %q", chk2Summary)
+	}
+}

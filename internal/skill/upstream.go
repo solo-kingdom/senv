@@ -148,18 +148,91 @@ type UpstreamItemCheckResult struct {
 
 // UpstreamCheckResult 描述对一条 skill（含其 0~N 个上游）的汇总对账结果。
 type UpstreamCheckResult struct {
-	ID              string                    `json:"id"`
-	Group           string                    `json:"group"`
-	Upstream        string                    `json:"upstream,omitempty"`
-	Status          UpstreamStatus            `json:"status"`
-	CurrentVersion  string                    `json:"current_version,omitempty"`
-	UpstreamVersion string                    `json:"upstream_version,omitempty"`
-	NextVersion     string                    `json:"next_version,omitempty"`
-	CurrentSHA256   string                    `json:"current_sha256,omitempty"`
-	UpstreamSHA256  string                    `json:"upstream_sha256,omitempty"`
-	Diff            ArchiveDiff               `json:"diff,omitempty"`
-	Error           string                    `json:"error,omitempty"`
-	Upstreams       []UpstreamItemCheckResult `json:"upstreams,omitempty"`
+	ID                  string                    `json:"id"`
+	Group               string                    `json:"group"`
+	StorageMode         string                    `json:"storage_mode,omitempty"`
+	Upstream            string                    `json:"upstream,omitempty"`
+	Status              UpstreamStatus            `json:"status"`
+	CurrentVersion      string                    `json:"current_version,omitempty"`
+	UpstreamVersion     string                    `json:"upstream_version,omitempty"`
+	NextVersion         string                    `json:"next_version,omitempty"`
+	CurrentFingerprint  string                    `json:"current_fingerprint,omitempty"`
+	UpstreamFingerprint string                    `json:"upstream_fingerprint,omitempty"`
+	CurrentSHA256       string                    `json:"current_sha256,omitempty"`
+	UpstreamSHA256      string                    `json:"upstream_sha256,omitempty"`
+	Diff                ArchiveDiff               `json:"diff,omitempty"`
+	Error               string                    `json:"error,omitempty"`
+	Upstreams           []UpstreamItemCheckResult `json:"upstreams,omitempty"`
+}
+
+// IsExternal 报告该检查结果对应的 skill 是否处于 external 指针模式。
+func (r *UpstreamCheckResult) IsExternal() bool {
+	return r != nil && r.StorageMode == storage.SkillStorageExternal
+}
+
+// ChangeSummary 返回面向人类阅读的变更摘要：
+//   - bundled 模式输出文件级统计（如 "+1 ~2 -0"）；
+//   - external 模式输出指针与树哈希变更（仅在本机旧缓存命中且有文件差异时追加文件统计，避免误导性 "+0 ~0 -0"）。
+func (r *UpstreamCheckResult) ChangeSummary() string {
+	if r == nil {
+		return ""
+	}
+	if r.IsExternal() {
+		return FormatExternalChangeSummary(r.CurrentFingerprint, r.UpstreamFingerprint, r.CurrentSHA256, r.UpstreamSHA256, r.Diff)
+	}
+	return r.Diff.Summary()
+}
+
+// ChangeSummary 返回单条上游的变更摘要（external 模式优先展示指针与树哈希状态）。
+func (u UpstreamItemCheckResult) ChangeSummary(external bool) string {
+	if external {
+		return FormatExternalChangeSummary(u.LastSyncedFingerprint, u.UpstreamFingerprint, u.CurrentSHA256, u.UpstreamSHA256, u.Diff)
+	}
+	return u.Diff.Summary()
+}
+
+// FormatExternalChangeSummary 格式化 external 指针模式的变更摘要。
+// 旧树未命中本机缓存时 diff 为空，此时只展示 pointer 与 tree sha256 状态，绝不输出 "+0 ~0 -0"。
+func FormatExternalChangeSummary(prevFP, newFP, prevSHA, newSHA string, diff ArchiveDiff) string {
+	var parts []string
+	if prevFP != "" || newFP != "" {
+		switch {
+		case prevFP != "" && newFP != "" && strings.EqualFold(prevFP, newFP):
+			parts = append(parts, fmt.Sprintf("pointer: %s (unchanged)", shortDigest(newFP, 7)))
+		case prevFP == "":
+			parts = append(parts, fmt.Sprintf("pointer: (none) -> %s", shortDigest(newFP, 7)))
+		case newFP == "":
+			parts = append(parts, fmt.Sprintf("pointer: %s -> (none)", shortDigest(prevFP, 7)))
+		default:
+			parts = append(parts, fmt.Sprintf("pointer: %s -> %s", shortDigest(prevFP, 7), shortDigest(newFP, 7)))
+		}
+	}
+	switch {
+	case prevSHA != "" && newSHA != "":
+		if strings.EqualFold(prevSHA, newSHA) {
+			parts = append(parts, "tree sha256 unchanged")
+		} else {
+			parts = append(parts, fmt.Sprintf("tree sha256 changed (%s -> %s)", shortDigest(prevSHA, 7), shortDigest(newSHA, 7)))
+		}
+	case prevSHA == "" && newSHA != "":
+		parts = append(parts, fmt.Sprintf("tree sha256 changed (%s)", shortDigest(newSHA, 7)))
+	case prevSHA != "" && newSHA == "":
+		parts = append(parts, "tree sha256 unchanged")
+	}
+	if !diff.Empty() {
+		parts = append(parts, diff.Summary())
+	}
+	if len(parts) == 0 {
+		return "external pointer"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func shortDigest(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
 
 // HasActionableUpdates 报告在给定的 force 策略下是否存在可拉取更新的上游。
@@ -200,17 +273,38 @@ type PullOptions struct {
 
 // UpstreamPullResult 描述一次上游拉取写入的结果。
 type UpstreamPullResult struct {
-	ID               string              `json:"id"`
-	Group            string              `json:"group"`
-	Upstream         string              `json:"upstream,omitempty"`
-	Updated          bool                `json:"updated"`
-	PreviousVersion  string              `json:"previous_version,omitempty"`
-	NewVersion       string              `json:"new_version,omitempty"`
-	Diff             ArchiveDiff         `json:"diff,omitempty"`
-	UpdatedUpstreams []string            `json:"updated_upstreams,omitempty"`
-	SkippedConflicts []string            `json:"skipped_conflicts,omitempty"`
-	SkippedMissing   []string            `json:"skipped_missing,omitempty"`
-	Entry            *storage.SkillEntry `json:"-"`
+	ID                  string              `json:"id"`
+	Group               string              `json:"group"`
+	StorageMode         string              `json:"storage_mode,omitempty"`
+	Upstream            string              `json:"upstream,omitempty"`
+	Updated             bool                `json:"updated"`
+	PreviousVersion     string              `json:"previous_version,omitempty"`
+	NewVersion          string              `json:"new_version,omitempty"`
+	PreviousFingerprint string              `json:"previous_fingerprint,omitempty"`
+	NewFingerprint      string              `json:"new_fingerprint,omitempty"`
+	PreviousSHA256      string              `json:"previous_sha256,omitempty"`
+	NewSHA256           string              `json:"new_sha256,omitempty"`
+	Diff                ArchiveDiff         `json:"diff,omitempty"`
+	UpdatedUpstreams    []string            `json:"updated_upstreams,omitempty"`
+	SkippedConflicts    []string            `json:"skipped_conflicts,omitempty"`
+	SkippedMissing      []string            `json:"skipped_missing,omitempty"`
+	Entry               *storage.SkillEntry `json:"-"`
+}
+
+// IsExternal 报告该 pull 结果对应的 skill 是否处于 external 指针模式。
+func (r *UpstreamPullResult) IsExternal() bool {
+	return r != nil && r.StorageMode == storage.SkillStorageExternal
+}
+
+// ChangeSummary 返回 pull 结果的变更摘要（external 模式展示指针与树哈希变更，避免 "+0 ~0 -0"）。
+func (r *UpstreamPullResult) ChangeSummary() string {
+	if r == nil {
+		return ""
+	}
+	if r.IsExternal() {
+		return FormatExternalChangeSummary(r.PreviousFingerprint, r.NewFingerprint, r.PreviousSHA256, r.NewSHA256, r.Diff)
+	}
+	return r.Diff.Summary()
 }
 
 // ClassifyUpstream 判断已校验的 upstream 属于本地路径、HTTP(S) URL、SkillHub 还是 GitHub 上游。
@@ -855,6 +949,7 @@ func (m *Manager) CheckUpstreamWithOptions(ctx context.Context, id string, opts 
 	res := &UpstreamCheckResult{
 		ID:             entry.ID,
 		Group:          entry.NormalizedGroup(),
+		StorageMode:    entry.NormalizedStorageMode(),
 		CurrentVersion: curVer,
 		CurrentSHA256:  sha256Hex(currentArchive),
 	}
@@ -1222,6 +1317,7 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 			pullRes = &UpstreamPullResult{
 				ID:               existing.ID,
 				Group:            existing.NormalizedGroup(),
+				StorageMode:      existing.NormalizedStorageMode(),
 				Upstream:         check.Upstream,
 				Updated:          false,
 				PreviousVersion:  existing.CurrentVersion,
@@ -1264,6 +1360,7 @@ func (m *Manager) PullUpstream(ctx context.Context, id string, opts PullOptions)
 		pullRes = &UpstreamPullResult{
 			ID:               entry.ID,
 			Group:            entry.NormalizedGroup(),
+			StorageMode:      entry.NormalizedStorageMode(),
 			Upstream:         singleSrc,
 			Updated:          true,
 			PreviousVersion:  existing.CurrentVersion,
@@ -1292,12 +1389,18 @@ func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.Skil
 			return nil, fmt.Errorf("skill %q: %w", entry.ID, err)
 		}
 	}
+	curVer := spec.LastSyncedVersion
+	if curVer == "" && len(spec.LastSyncedFingerprint) >= 7 {
+		curVer = spec.LastSyncedFingerprint[:7]
+	}
 	res := &UpstreamCheckResult{
-		ID:             entry.ID,
-		Group:          entry.NormalizedGroup(),
-		Upstream:       spec.Source,
-		CurrentVersion: spec.LastSyncedVersion,
-		CurrentSHA256:  spec.LastSyncedSHA256,
+		ID:                 entry.ID,
+		Group:              entry.NormalizedGroup(),
+		StorageMode:        entry.NormalizedStorageMode(),
+		Upstream:           spec.Source,
+		CurrentVersion:     curVer,
+		CurrentFingerprint: spec.LastSyncedFingerprint,
+		CurrentSHA256:      spec.LastSyncedSHA256,
 	}
 	item := UpstreamItemCheckResult{
 		Name:                  spec.Name,
@@ -1333,6 +1436,7 @@ func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.Skil
 			res.Upstreams = []UpstreamItemCheckResult{item}
 			res.Status = UpstreamUpToDate
 			res.UpstreamVersion = item.UpstreamVersion
+			res.UpstreamFingerprint = item.UpstreamFingerprint
 			res.UpstreamSHA256 = item.UpstreamSHA256
 			return res, nil
 		} else {
@@ -1380,6 +1484,7 @@ func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.Skil
 			res.Upstreams = []UpstreamItemCheckResult{item}
 			res.Status = UpstreamUpToDate
 			res.UpstreamVersion = item.UpstreamVersion
+			res.UpstreamFingerprint = item.UpstreamFingerprint
 			res.UpstreamSHA256 = item.UpstreamSHA256
 			return res, nil
 		} else {
@@ -1459,6 +1564,7 @@ func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.Skil
 	res.Upstreams = []UpstreamItemCheckResult{item}
 	res.Status, res.Error = aggregateUpstreamStatus(res.Upstreams)
 	res.UpstreamVersion = item.UpstreamVersion
+	res.UpstreamFingerprint = item.UpstreamFingerprint
 	res.UpstreamSHA256 = item.UpstreamSHA256
 	if item.Status == UpstreamOutdated {
 		if item.UpstreamVersion != "" {
@@ -1473,13 +1579,18 @@ func (m *Manager) checkExternalUpstream(ctx context.Context, entry *storage.Skil
 func (m *Manager) pullExternalLocked(index *storage.SkillIndex, existing storage.SkillEntry, check *UpstreamCheckResult, actionable []UpstreamItemCheckResult, opts PullOptions) (*UpstreamPullResult, error) {
 	if len(actionable) == 0 {
 		return &UpstreamPullResult{
-			ID:              existing.ID,
-			Group:           existing.NormalizedGroup(),
-			Upstream:        check.Upstream,
-			Updated:         false,
-			PreviousVersion: check.CurrentVersion,
-			NewVersion:      check.CurrentVersion,
-			Entry:           &existing,
+			ID:                  existing.ID,
+			Group:               existing.NormalizedGroup(),
+			StorageMode:         existing.NormalizedStorageMode(),
+			Upstream:            check.Upstream,
+			Updated:             false,
+			PreviousVersion:     check.CurrentVersion,
+			NewVersion:          check.CurrentVersion,
+			PreviousFingerprint: check.CurrentFingerprint,
+			NewFingerprint:      check.CurrentFingerprint,
+			PreviousSHA256:      check.CurrentSHA256,
+			NewSHA256:           check.CurrentSHA256,
+			Entry:               &existing,
 		}, nil
 	}
 	item := actionable[0]
@@ -1509,9 +1620,11 @@ func (m *Manager) pullExternalLocked(index *storage.SkillIndex, existing storage
 		}
 	}
 
+	prevFP := ups[0].LastSyncedFingerprint
+	prevSHA := ups[0].LastSyncedSHA256
 	prevVer := ups[0].LastSyncedVersion
-	if prevVer == "" && len(ups[0].LastSyncedFingerprint) >= 7 {
-		prevVer = ups[0].LastSyncedFingerprint[:7]
+	if prevVer == "" && len(prevFP) >= 7 {
+		prevVer = prevFP[:7]
 	}
 	newVer := item.UpstreamVersion
 	if newVer == "" && len(item.UpstreamFingerprint) >= 7 {
@@ -1533,14 +1646,19 @@ func (m *Manager) pullExternalLocked(index *storage.SkillIndex, existing storage
 	}
 
 	return &UpstreamPullResult{
-		ID:               updated.ID,
-		Group:            updated.NormalizedGroup(),
-		Upstream:         ups[0].Source,
-		Updated:          true,
-		PreviousVersion:  prevVer,
-		NewVersion:       newVer,
-		Diff:             item.Diff,
-		UpdatedUpstreams: []string{ups[0].Name},
-		Entry:            &updated,
+		ID:                  updated.ID,
+		Group:               updated.NormalizedGroup(),
+		StorageMode:         updated.NormalizedStorageMode(),
+		Upstream:            ups[0].Source,
+		Updated:             true,
+		PreviousVersion:     prevVer,
+		NewVersion:          newVer,
+		PreviousFingerprint: prevFP,
+		NewFingerprint:      item.UpstreamFingerprint,
+		PreviousSHA256:      prevSHA,
+		NewSHA256:           item.UpstreamSHA256,
+		Diff:                item.Diff,
+		UpdatedUpstreams:    []string{ups[0].Name},
+		Entry:               &updated,
 	}, nil
 }

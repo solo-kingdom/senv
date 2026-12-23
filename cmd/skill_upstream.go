@@ -266,7 +266,7 @@ func runSkillUpstreamAdd(cmd *cobra.Command, args []string) error {
 		if res.Updated {
 			auditOp(session.AuditOpSkill, "skill:"+res.Group+":"+res.ID+"@"+res.NewVersion, true, "pull "+bound.Name)
 			fmt.Fprintf(out, "✓ Pulled %s into %s: %s -> %s (%s)\n",
-				bound.Name, res.ID, res.PreviousVersion, res.NewVersion, res.Diff.Summary())
+				bound.Name, res.ID, res.PreviousVersion, res.NewVersion, res.ChangeSummary())
 		} else {
 			fmt.Fprintf(out, "  [up-to-date] %s (%s)\n", bound.Name, bound.Mount)
 		}
@@ -504,8 +504,8 @@ func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 		}
 		for _, res := range results {
 			line := fmt.Sprintf("  [%s] %s [%s] %s", res.Status, res.ID, res.Group, formatUpstreamVersionTransition(res))
-			if (res.Status == skill.UpstreamOutdated || res.Status == skill.UpstreamConflict) && !res.Diff.Empty() {
-				line += " (" + res.Diff.Summary() + ")"
+			if (res.Status == skill.UpstreamOutdated || res.Status == skill.UpstreamConflict) && (res.IsExternal() || !res.Diff.Empty()) {
+				line += " (" + res.ChangeSummary() + ")"
 			}
 			if len(res.Upstreams) == 1 {
 				u := res.Upstreams[0]
@@ -517,8 +517,8 @@ func runSkillCheckUpstream(cmd *cobra.Command, args []string) error {
 			if len(res.Upstreams) > 1 {
 				for _, u := range res.Upstreams {
 					uLine := fmt.Sprintf("    - [%s] %s [%s]", u.Status, u.Name, u.Mount)
-					if !u.Diff.Empty() {
-						uLine += " (" + u.Diff.Summary() + ")"
+					if res.IsExternal() || !u.Diff.Empty() {
+						uLine += " (" + u.ChangeSummary(res.IsExternal()) + ")"
 					}
 					if u.LocalModified {
 						uLine += " [local-modified]"
@@ -646,14 +646,14 @@ func runSkillPull(cmd *cobra.Command, args []string) error {
 				cur = "(unversioned)"
 			}
 			fmt.Fprintf(out, "  [update] %s [%s] %s -> %s (%s%s)\n",
-				res.ID, res.Group, cur, nextVer, res.Diff.Summary(), extraTag)
+				res.ID, res.Group, cur, nextVer, res.ChangeSummary(), extraTag)
 			for _, u := range res.Upstreams {
 				switch u.Status {
 				case skill.UpstreamOutdated:
-					fmt.Fprintf(out, "    - [update] %s [%s] (%s) <- %s\n", u.Name, u.Mount, u.Diff.Summary(), u.Source)
+					fmt.Fprintf(out, "    - [update] %s [%s] (%s) <- %s\n", u.Name, u.Mount, u.ChangeSummary(res.IsExternal()), u.Source)
 				case skill.UpstreamConflict:
 					if skillPullForce {
-						fmt.Fprintf(out, "    - [force-overwrite] %s [%s] (%s) <- %s\n", u.Name, u.Mount, u.Diff.Summary(), u.Source)
+						fmt.Fprintf(out, "    - [force-overwrite] %s [%s] (%s) <- %s\n", u.Name, u.Mount, u.ChangeSummary(res.IsExternal()), u.Source)
 					} else {
 						conflicts++
 						fmt.Fprintf(out, "    - [skip-conflict] %s [%s] (local modifications; pass --force)\n", u.Name, u.Mount)
@@ -755,10 +755,17 @@ func runSkillPull(cmd *cobra.Command, args []string) error {
 		if len(res.UpdatedUpstreams) > 0 && !item.entry.IsRootUpstream() {
 			upSuffix = " [" + strings.Join(res.UpdatedUpstreams, ", ") + "]"
 		}
-		fmt.Fprintf(out, "✓ pulled %s [%s]: %s -> %s (%s)%s\n", res.ID, res.Group, prev, res.NewVersion, res.Diff.Summary(), upSuffix)
+		fmt.Fprintf(out, "✓ pulled %s [%s]: %s -> %s (%s)%s\n", res.ID, res.Group, prev, res.NewVersion, res.ChangeSummary(), upSuffix)
 	}
 	if pulledCount > 0 {
-		fmt.Fprintln(out, "Next: run 'senv sync' and 'senv skill apply' to roll out updated skills.")
+		fmt.Fprintln(out, skillPullNextHint())
 	}
 	return finish()
+}
+
+func skillPullNextHint() string {
+	if isServerAutoSyncEnabled() {
+		return "Next: vault changes auto-sync to server on exit; run 'senv skill apply' to roll out updated skills."
+	}
+	return "Next: run 'senv sync' and 'senv skill apply' to roll out updated skills."
 }

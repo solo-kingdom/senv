@@ -1545,9 +1545,13 @@ func (t *skillTab) handleUpstreamChecked(msg skillUpstreamCheckedMsg) (Tab, tea.
 		case skill.UpstreamUpToDate:
 			return t, okToast(r.ID + ": up-to-date")
 		case skill.UpstreamOutdated:
-			return t, warnToast(fmt.Sprintf("%s: outdated (%s -> %s, %s; press p to pull)", r.ID, r.CurrentVersion, r.NextVersion, r.Diff.Summary()))
+			cur := r.CurrentVersion
+			if cur == "" {
+				cur = "(unversioned)"
+			}
+			return t, warnToast(fmt.Sprintf("%s: outdated (%s -> %s, %s; press p to pull)", r.ID, cur, r.NextVersion, r.ChangeSummary()))
 		case skill.UpstreamConflict:
-			return t, warnToast(fmt.Sprintf("%s: conflict on locally modified mount (%s; press p then F to force)", r.ID, r.Diff.Summary()))
+			return t, warnToast(fmt.Sprintf("%s: conflict on locally modified mount (%s; press p then F to force)", r.ID, r.ChangeSummary()))
 		case skill.UpstreamMissing:
 			return t, warnToast(r.ID + ": upstream missing")
 		default:
@@ -1610,8 +1614,12 @@ func (t *skillTab) handlePullPlanKey(key string) (Tab, tea.Cmd) {
 				return skillReloadMsg{toast: plan.ID + " already up-to-date", id: plan.ID}
 			}
 			recordAudit(mgrs, session.AuditOpSkill, "skill:"+res.Group+":"+res.ID+"@"+res.NewVersion, true, "pull")
+			prev := res.PreviousVersion
+			if prev == "" {
+				prev = "(unversioned)"
+			}
 			return skillReloadMsg{
-				toast: fmt.Sprintf("pulled %s: %s -> %s (%s)", res.ID, res.PreviousVersion, res.NewVersion, res.Diff.Summary()),
+				toast: fmt.Sprintf("pulled %s: %s -> %s (%s)", res.ID, prev, res.NewVersion, res.ChangeSummary()),
 				id:    res.ID,
 			}
 		}
@@ -2881,7 +2889,7 @@ func (t *skillTab) renderPullPlan() string {
 	}
 	fmt.Fprintf(&b, "skill: %s [%s]\n", p.ID, p.Group)
 	fmt.Fprintf(&b, "version: %s -> %s\n", cur, p.NextVersion)
-	fmt.Fprintf(&b, "changes: %s\n", p.Diff.Summary())
+	fmt.Fprintf(&b, "changes: %s\n", p.ChangeSummary())
 	for _, u := range p.Upstreams {
 		tag := string(u.Status)
 		if u.LocalModified {
@@ -2898,7 +2906,11 @@ func (t *skillTab) renderPullPlan() string {
 	if len(p.Diff.Removed) > 0 {
 		fmt.Fprintf(&b, "  - %s\n", strings.Join(p.Diff.Removed, ", "))
 	}
-	fmt.Fprintln(&b, "parent root files, metadata, extra_info, and prior snapshots are preserved.")
+	if p.IsExternal() {
+		fmt.Fprintln(&b, "external pointer will be updated (metadata and extra_info preserved).")
+	} else {
+		fmt.Fprintln(&b, "parent root files, metadata, extra_info, and prior snapshots are preserved.")
+	}
 	footer := "enter/y confirm · esc/n cancel"
 	if p.HasConflicts() {
 		footer = "enter/y pull non-conflicts · F force overwrite conflicts · esc/n cancel"
