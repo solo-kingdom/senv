@@ -157,6 +157,23 @@ func TestClientStallTimeoutAndErrorClassification(t *testing.T) {
 	if IsUnreachable(err) {
 		t.Fatalf("expected IsUnreachable(err)=false for timeout, got true: %v", err)
 	}
+	var reqErr *ServerRequestError
+	if !errors.As(err, &reqErr) || reqErr.Stage != "body_read" {
+		t.Fatalf("stalled body stage = %+v, want stage=body_read", reqErr)
+	}
+
+	// 3) Active slow-streaming body cut short by caller ctx deadline (not readTimeout stall) -> Stage="budget".
+	cBudget := newServerClientWithTimeout(srv.URL, "tok", 2*time.Second)
+	budgetCtx, cancelBudget := context.WithTimeout(context.Background(), 70*time.Millisecond)
+	defer cancelBudget()
+	_, _, errBudget := cBudget.Pull(budgetCtx, "slow-stream", 0)
+	if errBudget == nil {
+		t.Fatalf("expected caller budget timeout on slow-stream")
+	}
+	var budgetReqErr *ServerRequestError
+	if !errors.As(errBudget, &budgetReqErr) || budgetReqErr.Kind != "timeout" || budgetReqErr.Stage != "budget" {
+		t.Fatalf("caller budget expiry during body read = %+v (err=%v), want kind=timeout stage=budget", budgetReqErr, errBudget)
+	}
 
 	// Closed port -> IsUnreachable=true, IsTimeout=false.
 	closedSrv := httptest.NewServer(http.NewServeMux())

@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	autoSyncPullBudget   = 2 * time.Second
+	autoSyncPullBudget   = 10 * time.Second
+	preWritePullBudget   = 15 * time.Second
 	preWritePullThrottle = 2 * time.Second
 	autoSyncPushBudget   = 2 * time.Second
 	blockingPushBudget   = 10 * time.Second
@@ -122,7 +123,7 @@ func preWriteAutoPull(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	st := perflog.Start("sync.prewrite-pull")
-	ctx, cancel := context.WithTimeout(commandContext(cmd), autoSyncPullBudget)
+	ctx, cancel := context.WithTimeout(commandContext(cmd), preWritePullBudget)
 	defer cancel()
 	res, skip, err := sp.AutoPull(ctx, preWritePullThrottle, false)
 	if err != nil {

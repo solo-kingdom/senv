@@ -311,3 +311,12 @@ func TestReadCommandsExposeRefreshFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoPullBudgetConstants(t *testing.T) {
+	if autoSyncPullBudget < 10*time.Second {
+		t.Errorf("autoSyncPullBudget = %s, want >= 10s to cover large incremental pull on low-bandwidth links", autoSyncPullBudget)
+	}
+	if preWritePullBudget < 15*time.Second {
+		t.Errorf("preWritePullBudget = %s, want >= 15s (aligned with maxPushWaitBudget)", preWritePullBudget)
+	}
+}

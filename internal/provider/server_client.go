@@ -404,7 +404,13 @@ func (c *serverClient) doOnce(ctx context.Context, method, path string, body any
 			return nil
 		}
 		if err := decodeBoundedJSON(bodyReader, maxServerResponseBytes, out); err != nil {
-			if bodyReader.timedOut.Load() || errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if bodyReader.timedOut.Load() {
+				return classifyTransportErr(ctx, op, "body_read", time.Since(start), err)
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return classifyTransportErr(ctx, op, "budget", time.Since(start), err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
 				return classifyTransportErr(ctx, op, "body_read", time.Since(start), err)
 			}
 			return err

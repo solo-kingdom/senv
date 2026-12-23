@@ -27,8 +27,11 @@ func (p *ServerProvider) AutoSyncEnabled() bool { return p.autoSync }
 func (p *ServerProvider) SyncThrottleWindow() time.Duration { return p.syncThrottle }
 
 const (
-	// autoSyncBudget 是自动 pull/push 的默认基础预算，避免读写命令被慢网络拖住。
+	// autoSyncBudget 是自动 push 的默认基础预算，避免读写命令被慢网络拖住。
 	autoSyncBudget = 2 * time.Second
+	// defaultAutoPullBudget 是调用方未提供 ctx deadline 时 AutoPull 的兜底预算，
+	// 避免低带宽链路（~4 Mbps）上拉取单页大增量（~2 MiB gzip）被 2s 截断导致游标停滞。
+	defaultAutoPullBudget = 10 * time.Second
 	// maxAutoPushBudget 是按待推送载荷自适应放大后的最大等待预算。
 	maxAutoPushBudget = 15 * time.Second
 	// autoPushBytesPerSec 用于按待推字节数估算预算（按 128 KiB/s 保守估算）。
@@ -79,8 +82,8 @@ func (p *ServerProvider) LocalSyncSnapshot() (dirty int, lastPull time.Time, err
 	return len(p.collectDirty(st, current)), lastPull, nil
 }
 
-// AutoPull 读命令前的 best-effort 增量拉取：锁忙或节流窗口内跳过（零网络），
-// 拉取有 2s 超时预算，任何错误由调用方决定是否静默。
+// AutoPull 读/写命令前的 best-effort 增量拉取：锁忙或节流窗口内跳过（零网络），
+// 超时预算尊重调用方 ctx deadline（未设置时兜底 defaultAutoPullBudget），任何错误由调用方决定是否静默。
 // refresh=true 绕过节流窗口强制拉取。
 func (p *ServerProvider) AutoPull(ctx context.Context, throttle time.Duration, refresh bool) (*PullResult, AutoSyncSkip, error) {
 	lock, err := acquireSyncLock(p.cache.dataPath, false)
@@ -102,8 +105,12 @@ func (p *ServerProvider) AutoPull(ctx context.Context, throttle time.Duration, r
 			return nil, AutoSyncSkipThrottled, nil
 		}
 	}
-	pullCtx, cancel := context.WithTimeout(ctx, autoSyncBudget)
-	defer cancel()
+	pullCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		pullCtx, cancel = context.WithTimeout(ctx, defaultAutoPullBudget)
+		defer cancel()
+	}
 	// 后台 autoPull 禁止静默替换本地 Salt/PasswordKey，需显式 senv sync 确认。
 	res, err := p.pullWithOpts(pullCtx, false)
 	if err != nil {

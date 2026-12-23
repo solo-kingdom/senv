@@ -535,3 +535,56 @@ func TestAutoSyncConcurrentWritesKeepStateConsistent(t *testing.T) {
 		t.Fatal("metadata hash cleared after concurrent pushes")
 	}
 }
+
+type deadlineInspectServer struct {
+	serverAPI
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+func (d *deadlineInspectServer) Pull(ctx context.Context, vault string, since int64) ([]Entry, int64, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		d.hasDeadline = true
+		d.remaining = time.Until(dl)
+	}
+	return d.serverAPI.Pull(ctx, vault, since)
+}
+
+func TestAutoPullRespectsCallerDeadlineAndDefaultBudget(t *testing.T) {
+	srv := newFakeServer()
+	p, _ := newTestProvider(t, srv)
+
+	// 1) 调用方传入长预算（如 preWritePullBudget = 15s）时，AutoPull 不应截断回 2s。
+	ins := &deadlineInspectServer{serverAPI: srv}
+	p.api = ins
+	longCtx, cancelLong := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelLong()
+	if _, skip, err := p.AutoPull(longCtx, 0, true); err != nil || skip != AutoSyncRan {
+		t.Fatalf("AutoPull(15s): skip=%q err=%v", skip, err)
+	}
+	if !ins.hasDeadline || ins.remaining <= 10*time.Second {
+		t.Fatalf("AutoPull truncated caller deadline: has=%v remaining=%s, want >10s", ins.hasDeadline, ins.remaining)
+	}
+
+	// 2) 调用方未设 deadline 时，兜底使用 defaultAutoPullBudget（10s）。
+	ins = &deadlineInspectServer{serverAPI: srv}
+	p.api = ins
+	if _, skip, err := p.AutoPull(context.Background(), 0, true); err != nil || skip != AutoSyncRan {
+		t.Fatalf("AutoPull(bg): skip=%q err=%v", skip, err)
+	}
+	if !ins.hasDeadline || ins.remaining <= 5*time.Second || ins.remaining > defaultAutoPullBudget {
+		t.Fatalf("AutoPull default deadline: has=%v remaining=%s, want in (5s, %s]", ins.hasDeadline, ins.remaining, defaultAutoPullBudget)
+	}
+
+	// 3) 调用方传入更短 deadline 时，仍严格遵守调用方预算。
+	ins = &deadlineInspectServer{serverAPI: srv}
+	p.api = ins
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelShort()
+	if _, skip, err := p.AutoPull(shortCtx, 0, true); err != nil || skip != AutoSyncRan {
+		t.Fatalf("AutoPull(200ms): skip=%q err=%v", skip, err)
+	}
+	if !ins.hasDeadline || ins.remaining > 200*time.Millisecond {
+		t.Fatalf("AutoPull ignored tighter caller deadline: has=%v remaining=%s, want <=200ms", ins.hasDeadline, ins.remaining)
+	}
+}
