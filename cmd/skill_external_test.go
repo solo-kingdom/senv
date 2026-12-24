@@ -128,8 +128,8 @@ func TestSkillExternalCLIEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(appliedDir, "vendor.txt")); err != nil {
 		t.Fatalf("expected vendor.txt applied: %v", err)
 	}
-	if owned, ok, err := skill.ReadOwnedMeta(appliedDir); err != nil || !ok || owned.SHA256 == "" {
-		t.Fatalf("expected .senv-owned metadata with SHA256, got ok=%v meta=%+v err=%v", ok, owned, err)
+	if owned, ok, err := skill.ReadOwnedMeta(appliedDir); err != nil || !ok || owned.SHA256 == "" || owned.Mode != "external" || owned.Upstream == "" {
+		t.Fatalf("expected .senv-owned metadata with SHA256/mode/upstream, got ok=%v meta=%+v err=%v", ok, owned, err)
 	}
 
 	// 5. skill edit --mode bundled then back to --mode external

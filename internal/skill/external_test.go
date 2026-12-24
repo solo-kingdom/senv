@@ -195,6 +195,8 @@ func TestExternalMode_GitHubLargeTreesConcurrentAndPinnedApply(t *testing.T) {
 
 	results, err := applier.ApplyDirWithOptions("archify", recoveredDir, up.LastSyncedSHA256, ApplyOptions{
 		ExtraInfo: entry.ExtraInfo,
+		Mode:      "external",
+		Upstream:  up.Source,
 		Adopt:     true,
 	})
 	if err != nil {
@@ -216,8 +218,8 @@ func TestExternalMode_GitHubLargeTreesConcurrentAndPinnedApply(t *testing.T) {
 		t.Fatalf("expected executable bit preserved on scripts/run.sh")
 	}
 	owned, ok, err := ReadOwnedMeta(unmanaged)
-	if err != nil || !ok || owned.SHA256 != up.LastSyncedSHA256 {
-		t.Fatalf("expected OwnedMeta with SHA256=%s, got ok=%v meta=%+v err=%v", up.LastSyncedSHA256, ok, owned, err)
+	if err != nil || !ok || owned.SHA256 != up.LastSyncedSHA256 || owned.Mode != "external" || owned.Upstream != up.Source {
+		t.Fatalf("expected OwnedMeta with SHA256=%s mode=external upstream=%s, got ok=%v meta=%+v err=%v", up.LastSyncedSHA256, up.Source, ok, owned, err)
 	}
 
 	// 二次 Plan 必须为 skip
