@@ -778,7 +778,7 @@ go test ./...
 
 ## License
 
-MIT License
+[MITNC-1.1](LICENSE)
 
 ## Contributing
 

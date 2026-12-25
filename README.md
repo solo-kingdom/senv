@@ -788,7 +788,7 @@ go test ./...
 
 ## 许可证
 
-MIT License
+[MITNC-1.1](LICENSE)
 
 ## 贡献
 
